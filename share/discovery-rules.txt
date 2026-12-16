@@ -1,0 +1,3 @@
+prefix|Anti-Cheat Expert
+name|SGuardSvc64
+folder|Anti-Cheat Expert

@@ -1,0 +1,254 @@
+using System;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+namespace LocalAceSwitch
+{
+    // This executable has no dependency on the network, application settings,
+    // production signing key, or installed program. Each run owns a fresh folder.
+    internal static class RuleTests
+    {
+        private const string Header = "ACE-MODE-DISCOVERY-V1\n";
+        private const string Rows = "name|Example Service\nprefix|Example-\nfolder|Vendor\\Product\\Guard Tools\n";
+
+        private static void Check(bool ok,string message)
+        {
+            if (!ok) throw new InvalidOperationException(message);
+        }
+        private static void Reject<T>(Action action,string reason) where T : Exception
+        {
+            try { action(); }
+            catch (T) { return; }
+            throw new InvalidOperationException("Accepted " + reason);
+        }
+        private static RSACryptoServiceProvider Signer(int bits)
+        {
+            return new RSACryptoServiceProvider(bits,
+                new CspParameters(24) { Flags=CspProviderFlags.CreateEphemeralKey }) { PersistKeyInCsp=false };
+        }
+        private static byte[] Sign(RSACryptoServiceProvider rsa,string content)
+        {
+            var body = Encoding.UTF8.GetBytes(content);
+            using (var sha = SHA256.Create())
+            {
+                var signature = rsa.SignHash(sha.ComputeHash(body),CryptoConfig.MapNameToOID("SHA256"));
+                return body.Concat(Encoding.ASCII.GetBytes(Convert.ToBase64String(signature)+"\n")).ToArray();
+            }
+        }
+
+        // Generate a fully valid, signed document exactly at the byte boundary,
+        // so oversized-input tests do not accidentally pass on a syntax error.
+        private static byte[] Sized(RSACryptoServiceProvider rsa,int size)
+        {
+            var content = new StringBuilder(Header+"1\n");
+            int signedBytes = size-Convert.ToBase64String(new byte[rsa.KeySize/8]).Length-1;
+            for (int n=95;n>0;n--)
+            {
+                int width = (signedBytes-content.Length)/n;
+                string row = "folder|"+("Path"+n.ToString(CultureInfo.InvariantCulture)).PadRight(56,'a') +
+                    "\\" + new string('b',52) + "\\";
+                int tail = width-row.Length-1;
+                Check(tail >= 3 && tail <= 64,"Incorrect boundary fixture");
+                content.Append(row).Append('c',tail).Append('\n');
+            }
+            var raw = Sign(rsa,content.ToString());
+            Check(raw.Length==size,"Incorrect signed fixture length");
+            return raw;
+        }
+
+        private static void Format(RSACryptoServiceProvider rsa,string key,string folder)
+        {
+            var body = Header+"1\n"+Rows;
+            var valid = Sign(rsa,body);
+            var parsed = RuleDocument.Verify(valid,key);
+            Check(parsed.Revision==1 && parsed.Rules.Count==3 &&
+                parsed.Rules.Names.Single()=="Example Service" && parsed.Rules.Prefixes.Single()=="Example-" &&
+                parsed.Rules.Folders.Single()==@"Vendor\Product\Guard Tools","Typed fields lost");
+            using (var sha=SHA256.Create())
+                Check(parsed.Digest==BitConverter.ToString(sha.ComputeHash(valid)).Replace("-",""),"Digest does not cover the signed file");
+            valid[0]^=1;
+            Check(parsed.Bytes[0]=='A',"Caller changed verified bytes");
+            var original = parsed.Bytes;
+            Action<byte[]> invalid = bytes => Reject<InvalidDataException>(()=>RuleDocument.Verify(bytes,key),"invalid rule envelope");
+            invalid(null);
+            invalid(new byte[0]);
+            invalid(original.Take(original.Length-1).ToArray());
+            invalid(original.Concat(new byte[]{10}).ToArray());
+            invalid(new byte[]{239,187,191}.Concat(original).ToArray());
+            invalid(Encoding.ASCII.GetBytes(Encoding.ASCII.GetString(original).Replace("\n","\r\n")));
+            invalid(Encoding.ASCII.GetBytes(body+"not*base64\n"));
+            foreach (int i in new[]{0,Header.Length,body.IndexOf("Example",StringComparison.Ordinal),
+                body.IndexOf("Vendor",StringComparison.Ordinal),body.Length})
+            {
+                var changed=(byte[])original.Clone();
+                changed[i]=(byte)(changed[i]=='A' ? 'B' : 'A');
+                invalid(changed);
+            }
+            using (var stranger=Signer(2048)) invalid(Sign(stranger,body));
+            using (var weak=Signer(1024))
+                Reject<InvalidDataException>(()=>RuleDocument.Verify(Sign(weak,body),weak.ToXmlString(false)),"weak key");
+            invalid(Sign(rsa,"ACE-MODE-X64-V1\n1\n"+Rows));
+            invalid(Sign(rsa,"ACE-MODE-DISCOVERY-V2\n1\n"+Rows));
+            invalid(Sign(rsa,Header+"1\n"));
+            invalid(Sign(rsa,Header+"1\n"+Rows+"\n"));
+            invalid(Sign(rsa,Header+"1\nname|Example\r\n"));
+            invalid(Sign(rsa,Header+"1\nname|Example\u00a0Service\n"));
+            foreach (var version in new[]{"","0","-1","01","+1"," 1","1 ","1.0","2147483648","1\t"})
+                invalid(Sign(rsa,Header+version+"\n"+Rows));
+            foreach (var row in new[]{"name|Example Service","name|EXAMPLE SERVICE","prefix|example-",
+                @"folder|vendor\product\GUARD TOOLS","Name|Other","command|Start","url|https://example.invalid",
+                "regex|.*","name","name|bad|extra","name|","name|ab","prefix|abc","prefix|*","prefix|Test.*",
+                "name| Test","name|Test ","name|Test.","name|Bad\u0000Name","name|"+new string('x',65),
+                @"folder|..\Outside",@"folder|Folder\..\Other",@"folder|Folder\.\Other",@"folder|\Root",
+                @"folder|C:\Root",@"folder|\\server\share",@"folder|Vendor\\Product",@"folder|Vendor\",
+                @"folder|Vendor/Product",@"folder|Vendor\Product\Tools\Extra",@"folder|%APPDATA%\Vendor",
+                @"folder|Vendor\demo.txt:stream",@"folder|CON",@"folder|NUL.txt",@"folder|Vendor\Lpt1"})
+                invalid(Sign(rsa,body+row+"\n"));
+            var many = Header+"42\n"+String.Concat(Enumerable.Range(1,96).Select(i=>"name|Item"+i.ToString(CultureInfo.InvariantCulture)+"\n"));
+            Check(RuleDocument.Verify(Sign(rsa,many),key).Rules.Count==96,"Allowed rule count");
+            invalid(Sign(rsa,many+"name|Extra\n"));
+            var exact=Sized(rsa,RuleDocument.Limit);
+            Check(RuleDocument.Verify(exact,key).Rules.Count==95,"Rejected maximum size");
+            var larger=Sized(rsa,RuleDocument.Limit+1);
+            invalid(larger);
+            var local=Path.Combine(folder,"offline.txt");
+            File.WriteAllBytes(local,exact);
+            Check(RuleDocument.ReadSmall(local).SequenceEqual(exact),"Bounded local import");
+            File.WriteAllBytes(local,larger);
+            Reject<InvalidDataException>(()=>RuleDocument.ReadSmall(local),"oversized import");
+            File.WriteAllBytes(local,new byte[0]);
+            Reject<InvalidDataException>(()=>RuleDocument.ReadSmall(local),"empty import");
+            Reject<InvalidDataException>(()=>RuleDocument.ReadSmall(folder),"directory import");
+            Console.WriteLine("PASS signed format, key separation, malformed fields, duplicate and path checks, size limits");
+        }
+
+        private static void Cache(RSACryptoServiceProvider rsa,string key,string folder)
+        {
+            var none=CancellationToken.None;
+            var first=Sign(rsa,Header+"1\n"+Rows);
+            var second=Sign(rsa,Header+"2\nname|Second\n");
+            var changed=Sign(rsa,Header+"2\nname|Different\n");
+            var third=Sign(rsa,Header+"3\nname|Third\n");
+            var broken=(byte[])third.Clone();
+            broken[Header.Length]=(byte)'9';
+            var cache=new RuleCache(folder,key);
+            Check(cache.Highest==0 && cache.Current==null,"No initial built-in fallback");
+            var unsigned=Path.Combine(folder,"ace-rules-other.txt");
+            File.WriteAllText(unsigned,"unrelated");
+            var unrelated=Path.Combine(folder,"account-example.bin");
+            File.WriteAllText(unrelated,"preserve");
+            var one=Path.Combine(folder,"ace-rules-0000000001.txt");
+            var two=Path.Combine(folder,"ace-rules-0000000002.txt");
+            var three=Path.Combine(folder,"ace-rules-0000000003.txt");
+            using (var stop=new CancellationTokenSource())
+            {
+                stop.Cancel();
+                Reject<OperationCanceledException>(()=>cache.Save(first,stop.Token),"cancelled first write");
+                Check(!File.Exists(one) && cache.Current==null,"Cancelled write left data");
+                Check(cache.Save(first,none).Revision==1 && File.ReadAllBytes(one).SequenceEqual(first),"First save");
+                var otherInstance=new RuleCache(folder,key);
+                Check(cache.Save(second,none).Revision==2 && cache.Highest==2,"Second save");
+                Reject<OperationCanceledException>(()=>cache.Save(third,stop.Token),"cancelled later update");
+                Check(!File.Exists(three) && cache.Current.Revision==2,"Cancelled update changed active file");
+                Reject<InvalidDataException>(()=>otherInstance.Save(first,none),"stale process replay");
+                Reject<InvalidDataException>(()=>otherInstance.Save(changed,none),"stale process revision conflict");
+            }
+            var saved=File.GetLastWriteTimeUtc(two);
+            Check(cache.Save(second,none).Revision==2 && File.GetLastWriteTimeUtc(two)==saved,"Identical replay was not idempotent");
+            Reject<InvalidDataException>(()=>cache.Save(first,none),"downgrade");
+            Reject<InvalidDataException>(()=>cache.Save(changed,none),"conflicting signed document for same revision");
+            Reject<InvalidDataException>(()=>cache.Save(broken,none),"unsigned update");
+            Check(File.ReadAllBytes(two).SequenceEqual(second) && cache.Current.Revision==2 && !File.Exists(three),
+                "Rejected write damaged valid cache");
+            cache=new RuleCache(folder,key);
+            Check(cache.Highest==2 && cache.Current.Bytes.SequenceEqual(second),"Restart did not recover latest verified copy");
+            cache.Save(third,none);
+            Check(!File.Exists(one) && File.Exists(two) && File.Exists(three),"Cache retention");
+            File.WriteAllBytes(three,new byte[]{1,2,3});
+            cache=new RuleCache(folder,key);
+            Check(cache.Highest==3 && cache.Current.Revision==2,"Corrupt file did not preserve revision floor and fallback");
+            var migrated=Path.Combine(folder,"migrated");
+            Directory.CreateDirectory(migrated);
+            try
+            {
+                var copy=new RuleCache(migrated,key);
+                copy.CopyPrior(cache);
+                copy=new RuleCache(migrated,key);
+                Check(copy.Highest==3 && copy.Current.Revision==2,"Migration must preserve last good and floor");
+                Reject<InvalidDataException>(()=>copy.Save(second,none),"downgrade after migration");
+                Check(copy.Save(third,none).Revision==3,"Migrated floor must accept repair");
+            }
+            finally
+            {
+                ValidateFolder(migrated);
+                foreach (string path in Directory.GetFiles(migrated))
+                {
+                    Check(Path.GetDirectoryName(Path.GetFullPath(path))==migrated &&
+                        (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0,"Invalid migration cleanup path");
+                    File.Delete(path);
+                }
+                Directory.Delete(migrated,false);
+            }
+            Reject<InvalidDataException>(()=>cache.Save(second,none),"replay after latest cache file was damaged");
+            File.WriteAllBytes(three,first);
+            cache=new RuleCache(folder,key);
+            Check(cache.Highest==3 && cache.Current.Revision==2,"Authenticated data under incorrect filename");
+            File.WriteAllBytes(two,broken);
+            cache=new RuleCache(folder,key);
+            Check(cache.Highest==3 && cache.Current==null,"Invalid cache must fall back to built-in hints");
+            Reject<InvalidDataException>(()=>cache.Save(first,none),"older release after both copies failed");
+            Check(cache.Save(third,none).Revision==3 && File.ReadAllBytes(three).SequenceEqual(third),
+                "Could not repair corrupted cache with signed original");
+            Check(new RuleCache(folder,key).Current.Revision==3,"Restored cache lost on restart");
+            Check(File.ReadAllText(unsigned)=="unrelated" && File.ReadAllText(unrelated)=="preserve" &&
+                !Directory.EnumerateFiles(folder,".rules-*.tmp").Any(),"Unexpected file change or temporary file left behind");
+            Reject<IOException>(()=>new RuleCache(Path.Combine(folder,"..","escape"),key),"noncanonical cache root");
+            Console.WriteLine("PASS cancellation, replay, rollback, restart, retention, corrupted copies and recovery");
+        }
+
+        private static void ValidateFolder(string folder)
+        {
+            Check(Path.GetFullPath(folder)==folder && new DriveInfo(Path.GetPathRoot(folder)).DriveType==DriveType.Fixed,
+                "Expected fixed temporary volume");
+            for (var part=new DirectoryInfo(folder);part!=null;part=part.Parent)
+                Check((part.Attributes & (FileAttributes.ReparsePoint|FileAttributes.Directory))==FileAttributes.Directory,
+                    "Invalid test folder");
+        }
+        private static void Main()
+        {
+            string temp=Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\');
+            ValidateFolder(temp);
+            string leaf="AceRuleTest-"+Guid.NewGuid().ToString("N");
+            string folder=Path.Combine(temp,leaf);
+            Check(!Directory.Exists(folder) && !File.Exists(folder),"Test directory collision");
+            Directory.CreateDirectory(folder);
+            try
+            {
+                ValidateFolder(folder);
+                using (var rsa=Signer(2048))
+                {
+                    string key=rsa.ToXmlString(false);
+                    Format(rsa,key,folder);
+                    Cache(rsa,key,folder);
+                }
+            }
+            finally
+            {
+                ValidateFolder(folder);
+                Check(Path.GetDirectoryName(folder)==temp && Path.GetFileName(folder)==leaf,"Cleanup path changed");
+                foreach (var path in Directory.GetFiles(folder))
+                {
+                    Check(Path.GetDirectoryName(Path.GetFullPath(path))==folder &&
+                        (File.GetAttributes(path) & FileAttributes.ReparsePoint)==0,"Unsafe test file");
+                    File.Delete(path);
+                }
+                Directory.Delete(folder,false);
+            }
+            Console.WriteLine("PASS rule tests and isolated temporary folder cleanup");
+        }
+    }
+}

@@ -1,0 +1,105 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Security.Principal;
+
+namespace LocalAceSwitch
+{
+    internal enum TrayTone { Loading, Daily, Ace, Warning }
+
+    // Summarise only the observed snapshot. Previewing the other mode must
+    // never change the tray icon or turn ordinary game activity into a fault.
+    internal sealed class Diagnostics
+    {
+        internal readonly List<string> Problems = new List<string>();
+        internal readonly List<string> Advice = new List<string>();
+        internal bool PermissionIssue;
+        internal static bool OnlyOccupied(Plan plan)
+        {
+            return plan.Issues.Count == 1 && plan.Issues[0] == Engine.Occupied;
+        }
+        internal static string Detail(Snapshot snapshot, string issue)
+        {
+            foreach (string file in snapshot.UnreadableFiles)
+                if ((issue.StartsWith("未找到 ",StringComparison.Ordinal) && issue.EndsWith(file,StringComparison.OrdinalIgnoreCase)) ||
+                    (file == "ModeLogin.exe" && issue.Contains("缺少登录检查助手")))
+                    return file + " 目前无法读取，请核对文件和访问权限。";
+            return issue;
+        }
+        internal TrayTone Tone;
+        internal bool Warning { get { return Tone == TrayTone.Warning; } }
+        internal string Heading
+        {
+            get { return Problems.Count > 0 ? "有 " + Problems.Count + " 项需要核对" :
+                Warning ? "等待重启核对" : "未发现需要处理的问题"; }
+        }
+        private void Add(string problem, string advice)
+        {
+            if (!Problems.Contains(problem)) Problems.Add(problem);
+            if (!String.IsNullOrWhiteSpace(advice) && !Advice.Contains(advice)) Advice.Add(advice);
+        }
+        internal static bool Elevated()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                    return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch (Exception) { return false; }
+        }
+        internal static string ReadFailure(Exception error)
+        {
+            return Engine.PermissionFailure(error)
+                ? "没有权限读取配置。请通过已安装的快捷方式重新打开，确认管理员授权，并检查当前账户的数据目录访问权限。"
+                : "读取配置失败。请确认数据盘可用，再刷新状态。若仍失败，请保留备份并检查本工具的安装。\n" + error.Message;
+        }
+
+        internal static Diagnostics Review(Snapshot state, bool elevated)
+        {
+            var d = new Diagnostics();
+            var issues = state.Daily.Issues.Concat(state.Ace.Issues).Distinct().ToList();
+            d.PermissionIssue = !elevated || state.AccessDenied || issues.Any(s => s.Contains("权限不足"));
+            if (d.PermissionIssue) d.Add(!elevated ? "未取得管理员权限" : "部分项目拒绝访问",
+                "请从已安装的快捷方式打开，确认管理员授权，并检查当前账户的数据目录权限。");
+            if (state.UnreadableFiles.Count > 0) d.Add("无法读取 " + String.Join("、",state.UnreadableFiles),
+                "确认安装目录可访问后重新诊断。");
+            if (!state.Helper && !state.UnreadableFiles.Contains("ModeLogin.exe"))
+                d.Add("登录检查助手缺失","用本工具的正式安装包修复安装，保留原数据目录。");
+            var missing = new List<string>();
+            if (!state.DriverFile && !state.UnreadableFiles.Contains("ACE-BOOT.sys")) missing.Add("预启动驱动");
+            if (!state.TrayFile && !state.UnreadableFiles.Contains("ACE-Tray.exe")) missing.Add("托盘程序");
+            if (missing.Count > 0)
+                d.Add("未找到 ACE " + String.Join("、",missing),"如需使用 ACE 模式，请在游戏官方客户端检查或修复游戏文件。");
+            if (state.Duplicates.Warning)
+                d.Add(state.Duplicates.Summary,"请核对下方安装记录和路径，再通过官方客户端确认安装版本。");
+            if (state.Daily.CoverageWarning)
+                d.Add("部分组件登记无法核实","请查看下方的组件明细，退出游戏及启动器后重新诊断。");
+            if (state.Components == null || state.Components.Unknown)
+                d.Add("部分组件状态未知","请退出游戏及启动器后刷新，确认当前账户有权读取状态。");
+            if (state.LegacyDaily)
+                d.Add("仍在使用旧版日常配置",state.Hint);
+            else if (!state.Saved.HasValue && issues.Count == 0)
+                d.Add("启动配置与两种预设都不一致","选择模式查看变更预览。若使用了自定义配置，可以保留现状。");
+            else if (state.Waiting)
+                d.Advice.Add("请先保存工作，重启并登录后再核对。");
+            else if (state.Saved.HasValue && state.Helper && state.DriverFile && state.TrayFile &&
+                     state.Components != null && !state.Components.Unknown)
+            {
+                if (state.Saved == Mode.Daily && (state.Components.Busy || state.Driver != "已停止" || state.Tray != "未运行"))
+                    d.Add("日常模式仍有活动项或状态不明","请先正常退出游戏和启动器，再刷新状态。必要时保存工作后重启。");
+                if (state.Saved == Mode.Ace && state.Driver != "运行中")
+                    d.Add("ACE 预启动驱动未正常运行","请先确认是否已经重启，再通过游戏官方客户端检查安装。");
+                if (state.Saved == Mode.Ace && state.Tray != "运行中" && state.Audit == null)
+                    d.Add("ACE 托盘未运行","请在下次登录后复查托盘状态。");
+            }
+            if (issues.Any(s => s != Engine.Occupied && !s.Contains("权限不足") &&
+                !s.Contains("缺少登录检查助手") && !s.StartsWith("未找到 ",StringComparison.Ordinal)))
+                d.Add("模式配置检查未通过","请按下方的具体原因核对配置，再刷新状态。");
+            if (d.Problems.Count == 0 && !state.Waiting && state.Attention)
+                d.Add("当前配置需要核对",state.Hint);
+            d.Tone = d.Problems.Count > 0 || state.Waiting ? TrayTone.Warning :
+                state.Saved == Mode.Ace ? TrayTone.Ace : TrayTone.Daily;
+            return d;
+        }
+    }
+}

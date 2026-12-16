@@ -1,0 +1,183 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+
+// Offline WPF checks. No game scan, mode switch, startup toggle, folder picker or updater.
+internal static class GameListTests
+{
+    private const BindingFlags Members = BindingFlags.NonPublic | BindingFlags.Instance;
+    private const BindingFlags Static = BindingFlags.NonPublic | BindingFlags.Static;
+    private static Assembly program;
+
+    private static void Check(bool condition,string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+    private static Type Model(string name) { return program.GetType("LocalAceSwitch." + name,true); }
+    private static void Set(object target,string field,object value)
+    {
+        target.GetType().GetField(field,Members).SetValue(target,value);
+    }
+    private static object Entry(string name,string path,bool enabled,bool blocked)
+    {
+        var option = Activator.CreateInstance(Model("StartupOption"),true);
+        if (name != null)
+        {
+            var game = Activator.CreateInstance(Model("GameInfo"),true);
+            Set(game,"Name",name);
+            Set(game,"Root",path);
+            Set(game,"Evidence",path + @"\AntiCheatExpert\ACE-Setup64.exe");
+            Set(option,"Game",game);
+        }
+        var plan = Model("Plan").GetConstructor(Members,null,new[]{Model("SystemStore")},null)
+            .Invoke(new object[]{null});
+        if (blocked) Model("Plan").GetMethod("Check",Members).Invoke(plan,new object[]{false,"模拟状态异常"});
+        Set(option,"Change",plan);
+        Set(option,"Enabled",enabled);
+        Set(option,"ManagedOn",enabled);
+        Set(option,"Available",!blocked);
+        Set(option,"Description",enabled ? "已开启" : "已关闭");
+        return option;
+    }
+    private static IEnumerable<FrameworkElement> Elements(DependencyObject parent)
+    {
+        var node = parent as FrameworkElement;
+        if (node != null) yield return node;
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+            foreach (var child in Elements(VisualTreeHelper.GetChild(parent,i))) yield return child;
+    }
+    private static T Find<T>(Window panel,string id) where T : FrameworkElement
+    {
+        return Elements(panel).OfType<T>().Single(x => x.Name == id);
+    }
+    private static void Layout(Window panel)
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background,
+            new Action(delegate { frame.Continue = false; }));
+        Dispatcher.PushFrame(frame);
+        panel.UpdateLayout();
+    }
+    private static void Click(Window panel,string id)
+    {
+        Check(new[] { "GameAll","GameEnabled","GamePending","GameClear" }.Contains(id),"Unsafe test action");
+        var button = Find<Button>(panel,id);
+        Check(button.IsVisible && button.IsEnabled,id + " is unavailable");
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Layout(panel);
+    }
+    private static bool Visible(Window panel,string text)
+    {
+        return Elements(panel).OfType<TextBlock>().Any(x => x.IsVisible && x.Text == text);
+    }
+    private static void Totals(Window panel,int all,int enabled,int pending)
+    {
+        Layout(panel);
+        var expected = new[] { all,enabled,pending };
+        var ids = new[] { "GameAll","GameEnabled","GamePending" };
+        for (int i = 0; i < ids.Length; i++)
+        {
+            var caption = (string)Find<Button>(panel,ids[i]).Content;
+            Check(caption.EndsWith(" " + expected[i],StringComparison.Ordinal), "Unexpected count " + caption);
+        }
+    }
+    private static Window Open(object ui,IList entries)
+    {
+        var panel = (Window)Model("ModeWindow").GetMethod("GamesWindow",Members).Invoke(ui,new object[]{entries});
+        panel.ShowInTaskbar = false;
+        panel.ShowActivated = false;
+        panel.Opacity = 0;
+        panel.WindowStartupLocation = WindowStartupLocation.Manual;
+        panel.Left = -22000;
+        panel.Top = -22000;
+        panel.Show();
+        Layout(panel);
+        return panel;
+    }
+    private static void Test(object ui,IList items)
+    {
+        var panel = Open(ui,items);
+        try
+        {
+            Totals(panel,4,1,2);
+            var search = Find<TextBox>(panel,"GameSearch");
+            search.Text = "  BLUE  ";
+            Totals(panel,1,1,0);
+            Check(Visible(panel,"Blue Moon") && !Visible(panel,"星河"),"Name filter");
+            search.Text = "d:/GAMES/中文";
+            Totals(panel,1,0,0);
+            Check(Visible(panel,"星河"),"Path filter");
+            Click(panel,"GameEnabled");
+            Check(Find<TextBlock>(panel,"GameEmpty").IsVisible,"Missing empty state");
+            Click(panel,"GameClear");
+            Totals(panel,4,1,2);
+            Check(search.Text.Length == 0 && !Find<TextBlock>(panel,"GameEmpty").IsVisible,"Reset filter");
+            Click(panel,"GameEnabled");
+            Check(Visible(panel,"Blue Moon") && !Visible(panel,"星河"),"Enabled filter");
+            Click(panel,"GamePending");
+            Check(Visible(panel,"异常示例") && Visible(panel,"已移除游戏的自启项") && !Visible(panel,"Blue Moon"),
+                "Problem and stale entry classification");
+            search.Text = "异常";
+            Totals(panel,1,0,1);
+        }
+        finally { panel.Close(); }
+        var theme = Model("Theme");
+        theme.GetField("ForceDark",Static).SetValue(null,(bool?)true);
+        theme.GetMethod("Refresh",Static).Invoke(null,null);
+        panel = Open(ui,items);
+        try
+        {
+            Check(Find<TextBox>(panel,"GameSearch").Text == "异常" &&
+                (string)Find<Button>(panel,"GamePending").Tag == "Primary","Filter lost on rebuild");
+            panel.Width = 410;
+            Layout(panel);
+            Check(Find<TextBox>(panel,"GameSearch").ActualWidth > 48,"Narrow search box unusable");
+            Click(panel,"GameClear");
+            Totals(panel,4,1,2);
+            Check(((SolidColorBrush)panel.Background).Color.G < 128,"Dark theme");
+        }
+        finally { panel.Close(); }
+        items.Clear();
+        panel = Open(ui,items);
+        try
+        {
+            Totals(panel,0,0,0);
+            Check(Find<TextBlock>(panel,"GameEmpty").IsVisible,"No installed games message");
+        }
+        finally { panel.Close(); }
+    }
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            program = Assembly.LoadFile(Path.GetFullPath(args[0]));
+            var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            var ui = Activator.CreateInstance(Model("ModeWindow"),true);
+            var main = (Window)Model("ModeWindow").GetField("Window",Members).GetValue(ui);
+            try
+            {
+                // Give the sheet an owner without showing the main window or starting its Loaded workflow.
+                new WindowInteropHelper(main).EnsureHandle();
+                var items = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(Model("StartupOption")));
+                items.Add(Entry("Blue Moon",@"D:\Games\Blue",true,false));
+                items.Add(Entry("星河",@"D:\Games\中文目录",false,false));
+                items.Add(Entry("异常示例",@"D:\Other",false,true));
+                items.Add(Entry(null,null,false,false));
+                Test(ui,items);
+                Console.WriteLine("PASS offline game filters, counts, no matches, reset, refresh, dark and narrow views");
+            }
+            finally { main.Close(); app.Shutdown(); }
+            return 0;
+        }
+        catch (Exception e) { Console.Error.WriteLine(e); return 1; }
+    }
+}

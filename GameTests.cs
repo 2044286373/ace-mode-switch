@@ -1,0 +1,329 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using Microsoft.Win32;
+
+namespace LocalAceSwitch
+{
+    // Scan and signature checks are read-only. All configuration tests use an
+    // isolated store with no write-through, no launch and no service access.
+    internal static class GameTests
+    {
+        private const RegistryHive User = RegistryHive.CurrentUser;
+        private const RegistryHive Machine = RegistryHive.LocalMachine;
+        private const RegistryView Native = RegistryView.Registry64;
+        private const string Registration = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ACLOS";
+        private const string Approval = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+        private const string Run = StartupAudit.Run;
+        private const string Key = GameStartup.China;
+        private static readonly StringComparer Same = StringComparer.OrdinalIgnoreCase;
+
+        private sealed class Overlay : SystemStore
+        {
+            private readonly Dictionary<string,Setting> values =
+                new Dictionary<string,Setting>(StringComparer.OrdinalIgnoreCase);
+            internal readonly List<Slot> Writes = new List<Slot>();
+            internal bool MissingRegistration;
+
+            internal override Setting Read(Slot slot)
+            {
+                Setting value;
+                if (values.TryGetValue(slot.Id, out value)) return value;
+                if (!MissingRegistration && Same.Equals(slot.Path,Registration)) return base.Read(slot);
+                return Setting.From(null);
+            }
+            internal override string[] Names(RegistryHive hive, RegistryView view, string path)
+            {
+                var prefix = new Slot { Hive = hive, View = view, Path = path, Name = "" }.Id;
+                return values.Where(x => x.Value.Data != null && x.Key.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))
+                    .Select(x => x.Key.Substring(prefix.Length)).ToArray();
+            }
+            internal override void CheckServiceAccess(string name) { throw new Exception("Unexpected service access"); }
+            internal override void Write(Slot slot, Setting value)
+            {
+                bool ownRun = slot.Hive == User && slot.View == Native && Same.Equals(slot.Path,Run) &&
+                    (slot.Name == Key || GameStartup.IsExtra(slot.Name));
+                bool approval = Same.Equals(slot.Path,Approval) || Same.Equals(slot.Path,Approval + "32");
+                bool backup = slot.Hive == Machine && Same.Equals(slot.Path,@"SOFTWARE\LocalAceSwitch\Profiles");
+                Require(slot.Service == null && (ownRun || approval || backup), "Unexpected write outside game settings");
+                Writes.Add(slot);
+                values[slot.Id] = value;
+            }
+            private static Slot At(string path,string name,RegistryHive hive,RegistryView view)
+            {
+                return new Slot { Hive = hive, View = view, Path = path, Name = name };
+            }
+            internal void Seed(string path,string name,object value,RegistryHive hive = User,RegistryView view = Native)
+            {
+                values[At(path,name,hive,view).Id] = Setting.From(value);
+            }
+            internal Setting Get(string path,string name,RegistryHive hive = User,RegistryView view = Native)
+            {
+                return Read(At(path,name,hive,view));
+            }
+        }
+
+        private static void Require(bool ok,string message)
+        {
+            if (!ok) throw new InvalidOperationException(message);
+        }
+        private static void ExpectRejected(Overlay store,StartupOption option,string message)
+        {
+            int count = store.Writes.Count;
+            bool rejected = false;
+            try { GameStartup.Commit(store,option); }
+            catch (InvalidOperationException) { rejected = true; }
+            Require(rejected && store.Writes.Count == count, message);
+        }
+        private static byte[] Marker(byte value,byte stamp = 0)
+        {
+            var bytes = new byte[12];
+            bytes[0] = value;
+            bytes[4] = stamp;
+            return bytes;
+        }
+        private static void Restore(Overlay store)
+        {
+            var restore = Baseline.Restore(store);
+            Require(restore.Issues.Count == 0 && restore.Edits.Any(Baseline.IsRecord), "No valid recovery plan");
+            Engine.ApplyReadBack(store,restore);
+            Require(!Baseline.Exists(store), "Recovery point was not consumed");
+        }
+
+        private static GameInfo Scan()
+        {
+            List<GameInfo> games = GameCatalog.Scan();
+            var evidence = new HashSet<string>(Same);
+            foreach (var game in games)
+            {
+                Require(!String.IsNullOrWhiteSpace(game.Name) && Directory.Exists(game.Root) &&
+                    File.Exists(game.Evidence) && game.Evidence.StartsWith(game.Root + "\\",StringComparison.OrdinalIgnoreCase) &&
+                    evidence.Add(game.Evidence), "Missing or duplicate catalog evidence");
+                Require(GameEntry.IsId(GameEntry.Id(game)), "Unusable catalog id");
+                Require(!Same.Equals(Path.GetFileName(game.Root),"AntiCheatExpert"), "Shared component listed as game");
+            }
+            var results = GameStartup.Scan();
+            Require(results.Select(x => x.Key).Distinct(Same).Count() == results.Count, "Duplicate startup options");
+            foreach (var choice in results)
+                Require(choice.Change != null && (choice.Key == Key || GameStartup.IsExtra(choice.Key)) &&
+                    choice.Available == (choice.Change.Issues.Count == 0 && choice.Change.Edits.Count > 0),
+                    "Startup option did not match preview state");
+            var valorant = games.SingleOrDefault(game => game.IsValorant);
+            string installed = ClientInfo.InstalledPath();
+            if (installed != null)
+            {
+                Require(valorant != null && Same.Equals(valorant.Launcher,installed) &&
+                    results.Any(x => x.Key == Key && x.Game != null && x.Game.IsValorant), "Registered VAL installation not found");
+                Require(GameEntry.Trusted(installed) && !GameEntry.Eligible(valorant), "VAL should use its dedicated launcher verifier");
+            }
+            Console.WriteLine("PASS read-only scan: {0} install(s), {1} startup option(s), VAL detected={2}",
+                games.Count,results.Count,valorant != null);
+            return installed == null ? null : valorant;
+        }
+
+        private static void CheckIdentities()
+        {
+            var game = new GameInfo { Root = @"C:\Games\Sample" };
+            string id = GameEntry.Id(game);
+            var alternate = new GameInfo { Root = @"c:/games/SAMPLE/" };
+            Require(GameEntry.IsId(id) && id == GameEntry.Id(alternate), "Local identity is not canonical");
+            Require(!GameEntry.IsId(null) && !GameEntry.IsId(id + "x") && !GameEntry.IsId(new string('Z',32)),
+                "Malformed identity accepted");
+            Require(GameEntry.Id(new GameInfo { Root = @"..\Sample" }) == "" &&
+                GameEntry.Id(new GameInfo { Root = @"\\host\share\Sample" }) == "", "Unsafe local identity");
+            var steam = new GameInfo { Root = game.Root, SteamId = "12345" };
+            Require(GameEntry.Id(steam) == GameEntry.Id(new GameInfo { SteamId = steam.SteamId }) &&
+                GameEntry.Id(steam) != id && !GameEntry.Eligible(steam), "Steam id accepted without install evidence");
+            Require(GameCatalog.Local(Environment.SystemDirectory,true) == null &&
+                GameCatalog.Local(@"\\host\share\Game",true) == null &&
+                GameCatalog.Launcher(game.Root,game.Root + @"\SetupLauncher.exe") == null &&
+                GameCatalog.Launcher(game.Root,@"C:\Games\Sample2\Launcher.exe") == null,
+                "A non-game or out-of-tree entry was eligible");
+            string key = GameStartup.Prefix + id;
+            string command = GameStartup.ExtraCommand(key);
+            Require(GameStartup.Owned(key,command) && !GameStartup.Owned(key,command + " extra") &&
+                !GameStartup.IsExtra(key + ".extra") && !command.Contains(game.Root), "Opaque game command ownership");
+            Console.WriteLine("PASS game identity, local evidence boundaries and exact command ownership");
+        }
+
+        private static void CheckValorant(GameInfo game)
+        {
+            var store = new Overlay();
+            const string other = "OtherGame";
+            const string otherCommand = "\"C:\\Other\\Launcher.exe\" --login";
+            store.Seed(Run,other,otherCommand);
+            var enable = GameStartup.Read(store,game,Key,false);
+            Require(enable.Available && !enable.Enabled && enable.Change.ClientPath == game.Launcher &&
+                store.Writes.Count == 0, "Independent VAL enable unavailable");
+            GameStartup.Commit(store,enable);
+            string owned = "\"" + LauncherPlan.LoginHelper + "\" china \"" + game.Launcher + "\"";
+            Require(store.Get(Run,Key).Same(Setting.From(owned)) && GameStartup.Owned(Key,owned) &&
+                Baseline.Exists(store), "Managed command or backup missing");
+            ExpectRejected(store,enable,"Repeated enable applied the stale preview");
+            var disable = GameStartup.Read(store,game,Key,false);
+            Require(disable.Enabled && disable.ManagedOn && !disable.NativeOn && disable.Available, "Managed switch state");
+            GameStartup.Commit(store,disable);
+            Require(!GameStartup.Read(store,game,Key,false).Enabled && store.Get(Run,Key).Data == null,
+                "Managed switch did not turn off");
+            Restore(store);
+            Require(store.Get(Run,other).Same(Setting.From(otherCommand)), "Unrelated login command changed");
+
+            store.Seed(Run,Key,owned);
+            GameStartup.Commit(store,GameStartup.Read(store,game,Key,false));
+            Require(store.Get(Run,Key).Data == null, "Existing managed command was not removed");
+            Restore(store);
+            Require(store.Get(Run,Key).Same(Setting.From(owned)), "Original verified command not recovered");
+            Console.WriteLine("PASS independent VAL enable, stale click, disable and prior managed command restore");
+        }
+
+        private static void CheckVendor(GameInfo game, RegistryHive hive,RegistryView view)
+        {
+            var store = new Overlay();
+            const string name = "ACLOS";
+            string group = view == Native ? Approval : Approval + "32";
+            string original = "\"" + game.Launcher + "\" --autostart";
+            store.Seed(Run,name,original,hive,view);
+            store.Seed(group,name,Marker(2,7),hive);
+            var disable = GameStartup.Read(store,game,Key,false);
+            Require(disable.Enabled && disable.NativeOn && !disable.ManagedOn && disable.Available &&
+                disable.Change.Edits.Count == 1 && Same.Equals(disable.Change.Edits[0].Slot.Path,group),
+                "Native launcher was not recognized");
+            // Same on/off state, different pre-image. Commit must compare the actual bytes.
+            store.Seed(group,name,Marker(2,8),hive);
+            ExpectRejected(store,disable,"Stale native approval overwritten");
+            GameStartup.Commit(store,GameStartup.Read(store,game,Key,false));
+            Require(store.Get(group,name,hive).Same(Setting.From(Marker(3))) &&
+                store.Get(Run,name,hive,view).Same(Setting.From(original)), "Changed the vendor command itself");
+            var enable = GameStartup.Read(store,game,Key,false);
+            Require(!enable.Enabled && enable.Available, "Managed enable after native off");
+            GameStartup.Commit(store,enable);
+            var active = GameStartup.Read(store,game,Key,false);
+            Require(active.ManagedOn && !active.NativeOn, "Duplicate launch paths left enabled");
+            store.Seed(Run,name,@"C:\Other\aclos-launcher.exe",hive,view);
+            Require(Baseline.Restore(store).Issues.Count > 0, "Approval restore followed a replacement launcher");
+            store.Seed(Run,name,original,hive,view);
+            Restore(store);
+            Require(store.Get(group,name,hive).Same(Setting.From(Marker(2,8))) &&
+                store.Get(Run,Key).Data == null && store.Get(Run,name,hive,view).Same(Setting.From(original)),
+                "Vendor restore failed");
+            Console.WriteLine("PASS vendor {0}/{1} native startup, stale bytes, selective changes and restore",hive,view);
+        }
+
+        private static void CheckBlocked(GameInfo game)
+        {
+            var store = new Overlay();
+            var proposed = GameStartup.Read(store,game,Key,false);
+            Require(proposed.Available, "Missing initial preview");
+            const string unrelated = @"C:\Unrelated\Launcher.exe";
+            store.Seed(Run,Key,unrelated);
+            ExpectRejected(store,proposed,"Foreign same-name command overwritten after preview");
+            var conflict = GameStartup.Read(store,game,Key,false);
+            Require(!conflict.Available && conflict.Change.Issues.Count > 0, "Foreign command offered for editing");
+            ExpectRejected(store,conflict,"Foreign command was changed");
+            Require(store.Get(Run,Key).Same(Setting.From(unrelated)), "Name conflict not preserved");
+            store.Seed(Run,Key,null);
+            var shared = GameStartup.Read(store,game,Key,true);
+            Require(!shared.Available && shared.Change.Issues.Count > 0, "Shared launcher enabled");
+            ExpectRejected(store,shared,"Shared launcher commit");
+            store.MissingRegistration = true;
+            ExpectRejected(store,proposed,"Unregistered launcher accepted after preview");
+            Require(!GameStartup.Read(store,game,Key,false).Available, "Missing installation record");
+            store.MissingRegistration = false;
+            var missing = new GameInfo { IsValorant = true, Name = game.Name, Root = game.Root,
+                Launcher = game.Launcher, Evidence = game.Evidence + ".missing" };
+            Require(!GameStartup.Read(store,missing,Key,false).Available, "Missing installation evidence");
+            store.Seed(Run,"ACLOS","\"" + game.Launcher + "\"");
+            store.Seed(Approval,"ACLOS",new byte[] { 99 });
+            var invalid = GameStartup.Read(store,game,Key,false);
+            Require(!invalid.Available && invalid.Change.Issues.Count > 0, "Unexpected approval accepted");
+            ExpectRejected(store,invalid,"Malformed approval changed");
+            Require(store.Writes.Count == 0, "Blocked tests wrote data");
+            Console.WriteLine("PASS same-name conflict, shared launcher, missing registration/evidence and malformed state");
+        }
+
+        private static void CheckOrphan()
+        {
+            var store = new Overlay();
+            var game = new GameInfo { Name = "Missing", Root = @"C:\GameTests\Missing" };
+            string key = GameStartup.Prefix + GameEntry.Id(game);
+            var blocked = GameStartup.Read(store,game,key,false);
+            Require(!blocked.Available && blocked.Change.Issues.Count > 0 && !GameEntry.Eligible(game),
+                "Missing independent launcher accepted");
+            string owned = GameStartup.ExtraCommand(key);
+            store.Seed(Run,key,owned);
+            store.Seed(Run,Key,@"C:\Other\Unknown.exe");
+            var cleanup = GameStartup.Cleanup(store);
+            Require(cleanup.Edits.Count == 1 && cleanup.Edits[0].Slot.Name == key && cleanup.Edits[0].After.Data == null,
+                "Cleanup should target only valid owned commands");
+            var removed = GameStartup.Read(store,null,key,false);
+            Require(removed.Enabled && removed.Available, "Orphan command cannot be removed");
+            GameStartup.Commit(store,removed);
+            Require(store.Get(Run,key).Data == null && store.Get(Run,Key).Data != null &&
+                Baseline.Restore(store).Issues.Count > 0, "Orphan command removed incorrectly or silently re-enabled");
+            Console.WriteLine("PASS missing entry, orphan cleanup and unavailable game restore protection");
+        }
+
+        private static void CheckAudit()
+        {
+            const long boot = 63000000000L;
+            string command = StartupAudit.Create(true,true,boot);
+            var pending = StartupAudit.Parse(command);
+            var login = StartupAudit.Parse(StartupAudit.Create(false,false,boot));
+            Require(pending != null && pending.Restart && pending.Ace && pending.Boot == boot &&
+                pending.Pending(boot+3) && !pending.Pending(boot+4) && login != null && !login.Ace &&
+                !login.Pending(boot) && !login.Restart, "Audit command round trip or boot boundary");
+            foreach (string bad in new[] { null,"",command+" extra",command.Substring(0,command.Length-1),
+                command.Replace("verify ace","verify invalid"),command.Replace(" boot "," now "),
+                command.Replace("63000000000","0"),command.Replace("63000000000","-1"),
+                command.Replace("ModeLogin.exe","Different.exe") })
+                Require(StartupAudit.Parse(bad) == null,"Invalid audit command accepted");
+            var store = new Overlay();
+            var same = new Plan(store);
+            var changed = new Plan(store);
+            changed.Edits.Add(new Edit { Slot = new Slot { Service = "ACE-BOOT" } });
+            Require(!Engine.NeedsRestart(Mode.Ace,same,"运行中",null,boot) &&
+                Engine.NeedsRestart(Mode.Ace,same,"已停止",null,boot) &&
+                Engine.NeedsRestart(Mode.Ace,changed,"运行中",null,boot) &&
+                Engine.NeedsRestart(Mode.Ace,same,"运行中",pending,boot) &&
+                !Engine.NeedsRestart(Mode.Ace,same,"运行中",pending,boot+10) &&
+                !Engine.NeedsRestart(Mode.Daily,same,"运行中",pending,boot) &&
+                Engine.NeedsRestart(Mode.Daily,changed,"运行中",null,boot) &&
+                !Engine.NeedsRestart(Mode.Daily,changed,"已停止",null,boot), "Incorrect restart recommendation");
+            Require(StartupAudit.Diagnose(true,1,"运行中",true) == null &&
+                StartupAudit.Diagnose(false,3,"运行中",false) != null &&
+                StartupAudit.Diagnose(false,3,"已停止",false) != null &&
+                StartupAudit.Diagnose(false,4,"已停止",false) == null &&
+                StartupAudit.Diagnose(false,4,"已停止",true) != null &&
+                StartupAudit.Diagnose(false,4,"运行中",false) != null &&
+                StartupAudit.Diagnose(true,3,"运行中",true) != null &&
+                StartupAudit.Diagnose(true,1,"已停止",true) != null &&
+                StartupAudit.Diagnose(true,1,"运行中",false) != null &&
+                StartupAudit.Diagnose(false,3,"未知",false) != null, "Startup diagnosis");
+            Console.WriteLine("PASS audit parsing, pending restart rules and startup diagnosis");
+        }
+
+        internal static int Main()
+        {
+            Console.OutputEncoding = new UTF8Encoding(false);
+            try
+            {
+                CheckIdentities();
+                CheckAudit();
+                var game = Scan();
+                if (game != null)
+                {
+                    CheckValorant(game);
+                    CheckVendor(game,User,Native);
+                    CheckVendor(game,Machine,RegistryView.Registry32);
+                    CheckBlocked(game);
+                }
+                else Console.WriteLine("SKIP VAL integration on a host without the registered launcher");
+                CheckOrphan();
+                return 0;
+            }
+            catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+    }
+}

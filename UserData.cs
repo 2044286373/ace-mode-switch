@@ -1,0 +1,349 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32;
+
+namespace LocalAceSwitch
+{
+    internal static class UserData
+    {
+        internal const string ProfilePath = @"SOFTWARE\LocalAceSwitch\Profiles";
+        internal static string Sid
+        {
+            get { using (var account = WindowsIdentity.GetCurrent()) return account.User.Value; }
+        }
+        internal static AccountData Current
+        {
+            get
+            {
+                if (!InstallLocation.IsInstalled) throw new InvalidOperationException("尚未安装软件。");
+                return new AccountData(InstallLocation.DataFolder, InstallLocation.PreviousDataFolder,
+                    Sid, ReadRegistry);
+            }
+        }
+        internal static void Migrate()
+        {
+            if (!InstallLocation.IsInstalled) return;
+            try { Current.Migrate(); }
+            catch (Exception e)
+            {
+                throw new InvalidOperationException("无法打开或迁移此账户的数据。请检查数据盘、原数据目录及访问权限。"
+                    + "\n已保留原始数据。\n" + e.Message, e);
+            }
+        }
+        // The 4.2 values remain available for rollback. Never write to them after migration.
+        private static AccountData.Record ReadRegistry()
+        {
+            var result = new AccountData.Record();
+            using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (var key = machine.OpenSubKey(ProfilePath))
+            {
+                string sid = Sid;
+                if (key != null && key.GetValueNames().Contains(sid, StringComparer.OrdinalIgnoreCase))
+                {
+                    result.Backup = key.GetValue(sid, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as byte[];
+                    if (result.Backup == null || key.GetValueKind(sid) != RegistryValueKind.Binary)
+                        throw new InvalidDataException("原配置备份的类型异常。");
+                }
+            }
+            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\LocalAceSwitch\Updates"))
+            {
+                object flag = key == null ? null : key.GetValue("OnLaunch");
+                if (flag != null)
+                {
+                    if (!Object.Equals(flag, 0) && !Object.Equals(flag, 1))
+                        throw new InvalidDataException("原自动更新选项异常。");
+                    result.OnLaunch = (int)flag == 1;
+                }
+            }
+            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\LocalAceSwitch\Activity"))
+            {
+                object rows = key == null ? null : key.GetValue("Recent");
+                if (rows != null && !(rows is string[])) throw new InvalidDataException("原历史记录格式异常。");
+                if (rows != null) result.Recent = (string[])rows;
+            }
+            return result;
+        }
+    }
+
+    // The installed data root and account directory are writable only by administrators.
+    // Only recent.bin accepts writes from a non-elevated sign-in helper for this SID.
+    internal sealed class AccountData
+    {
+        internal sealed class Record
+        {
+            internal byte[] Backup;
+            internal bool? OnLaunch;
+            internal string[] Recent = new string[0];
+            internal string Source;
+        }
+        // Preference changes and asynchronous switch/rollback writes share one file.
+        internal static readonly object ProfileGate = new object();
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly byte[] BackupPurpose = Encoding.ASCII.GetBytes("LocalAceSwitch.Profile.v1");
+        private const string Profile = "profile.bin", Recent = "recent.bin";
+        private readonly string root, previous, sid;
+        private readonly Func<Record> legacy;
+        private readonly byte[] profilePurpose, recentPurpose;
+        private string Folder { get { return Path.Combine(root, sid); } }
+
+        internal AccountData(string folder, string oldFolder, string account, Func<Record> readLegacy)
+        {
+            root = Normalize(folder);
+            previous = String.IsNullOrEmpty(oldFolder) ? "" : Normalize(oldFolder);
+            if (String.Equals(root, previous, StringComparison.OrdinalIgnoreCase)) previous = "";
+            sid = new SecurityIdentifier(account).Value;
+            legacy = readLegacy;
+            profilePurpose = Utf8.GetBytes("LocalAceSwitch.Account.v1|" + sid);
+            recentPurpose = Utf8.GetBytes("LocalAceSwitch.Recent.v1|" + sid);
+        }
+        private static string Normalize(string path)
+        {
+            if (String.IsNullOrEmpty(path) || path.Length < 4 || path[1] != ':' || path[2] != '\\')
+                throw new InvalidDataException("必须指定本机数据目录。");
+            string full = Path.GetFullPath(path).TrimEnd('\\');
+            if (full.Length < 4) throw new InvalidDataException("不能将盘符根目录用作数据目录。");
+            return full;
+        }
+        private static void CheckPath(string path, bool directory)
+        {
+            var flags = File.GetAttributes(path);
+            if ((flags & FileAttributes.ReparsePoint) != 0 || ((flags & FileAttributes.Directory) != 0) != directory)
+                throw new IOException("数据目录或文件类型异常，请检查存储位置。");
+        }
+        // Missing root, inaccessible volume and a damaged existing account must never
+        // look like a new account. Only absence of the SID directory means first use.
+        private string FindFolder(string path)
+        {
+            for (var part = new DirectoryInfo(path); part != null; part = part.Parent)
+                CheckPath(part.FullName, true);
+            string folder = Path.Combine(path, sid);
+            try { CheckPath(folder, true); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { CheckPath(path, true); return null; }
+            return folder;
+        }
+        private static void CheckBackup(byte[] blob)
+        {
+            if (blob == null) return;
+            if (blob.Length > 0 && blob.Length < 262144)
+            {
+                byte[] plain = ProtectedData.Unprotect(blob, BackupPurpose, DataProtectionScope.CurrentUser);
+                if (plain.Length > 16 && plain.Length < 250000 && BitConverter.ToInt32(plain, 0) == 1 &&
+                    BitConverter.ToInt64(plain, 4) >= 0 && BitConverter.ToInt64(plain, 4) <= DateTime.MaxValue.Ticks &&
+                    BitConverter.ToInt32(plain, 12) > 0 && BitConverter.ToInt32(plain, 12) <= 128) return;
+            }
+            throw new InvalidDataException("配置备份校验失败，已停止写入。");
+        }
+        private static BinaryReader Open(string path, byte[] purpose, int limit)
+        {
+            CheckPath(path, false);
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            using (var reader = new BinaryReader(file))
+            {
+                if (file.Length <= 0 || file.Length > limit) throw new InvalidDataException("账户数据大小异常。");
+                byte[] data = ProtectedData.Unprotect(reader.ReadBytes((int)file.Length), purpose, DataProtectionScope.CurrentUser);
+                return new BinaryReader(new MemoryStream(data), Utf8);
+            }
+        }
+        private Record Load(string folder)
+        {
+            using (var r = Open(Path.Combine(folder, Profile), profilePurpose, 300000))
+            {
+                var record = new Record { Source = r.ReadString() };
+                byte flag = r.ReadByte();
+                int length = r.ReadInt32();
+                if (flag > 2 || length < 0 || length >= 262144 || r.BaseStream.Length - r.BaseStream.Position != length)
+                    throw new InvalidDataException("账户配置格式异常。");
+                if (flag != 2) record.OnLaunch = flag == 1;
+                if (length > 0) record.Backup = r.ReadBytes(length);
+                CheckBackup(record.Backup);
+                return record;
+            }
+        }
+        private void Save(string folder, Record record, bool replace)
+        {
+            CheckBackup(record.Backup);
+            byte[] bytes;
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream, Utf8))
+            {
+                writer.Write(record.Source);
+                writer.Write((byte)(record.OnLaunch.HasValue ? record.OnLaunch.Value ? 1 : 0 : 2));
+                writer.Write(record.Backup == null ? 0 : record.Backup.Length);
+                if (record.Backup != null) writer.Write(record.Backup);
+                writer.Flush();
+                bytes = ProtectedData.Protect(stream.ToArray(), profilePurpose, DataProtectionScope.CurrentUser);
+            }
+            string path = Path.Combine(folder, Profile);
+            string temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    file.Write(bytes, 0, bytes.Length);
+                    file.Flush(true);
+                }
+                if (replace) { CheckPath(path, false); File.Replace(temp, path, null); }
+                else File.Move(temp, path);
+            }
+            finally { File.Delete(temp); }
+        }
+        private static string[] Filter(string[] rows)
+        {
+            return rows.Where(row => !String.IsNullOrEmpty(row) && row.Length < 220).Take(30).ToArray();
+        }
+        private string[] LoadRecent(string folder)
+        {
+            using (var r = Open(Path.Combine(folder, Recent), recentPurpose, 32768))
+            {
+                int count = r.ReadInt32();
+                if (count < 0 || count > 30) throw new InvalidDataException("历史记录数量异常。");
+                string[] rows = new string[count];
+                for (int i = 0; i < count; i++) rows[i] = r.ReadString();
+                if (r.BaseStream.Position != r.BaseStream.Length) throw new InvalidDataException("历史记录格式异常。");
+                return Filter(rows);
+            }
+        }
+        private void SaveRecent(string folder, string[] rows, bool create)
+        {
+            string file = Path.Combine(folder, Recent);
+            rows = Filter(rows);
+            byte[] bytes;
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream, Utf8))
+            {
+                writer.Write(rows.Length);
+                foreach (string row in rows) writer.Write(row);
+                writer.Flush();
+                bytes = ProtectedData.Protect(stream.ToArray(), recentPurpose, DataProtectionScope.CurrentUser);
+            }
+            if (!create) CheckPath(file, false);
+            using (var output = new FileStream(file, create ? FileMode.CreateNew : FileMode.Open,
+                FileSystemRights.WriteData, FileShare.None, 4096, FileOptions.None))
+            {
+                output.Write(bytes, 0, bytes.Length);
+                output.SetLength(bytes.Length);
+                output.Flush(true);
+            }
+            if (create)
+            {
+                var acl = File.GetAccessControl(file);
+                acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid), FileSystemRights.WriteData,
+                    AccessControlType.Allow));
+                File.SetAccessControl(file, acl);
+            }
+        }
+        private Record Source()
+        {
+            string folder = previous.Length == 0 ? null : FindFolder(previous);
+            if (folder == null)
+            {
+                Record record = legacy();
+                CheckBackup(record.Backup);
+                return record;
+            }
+            return ReadPrevious(folder);
+        }
+        private Record ReadPrevious(string folder)
+        {
+            var saved = Load(folder);
+            saved.Recent = LoadRecent(folder);
+            return saved;
+        }
+        internal void Migrate()
+        {
+            string existing = FindFolder(root);
+            if (existing != null)
+            {
+                var current = Load(existing);
+                // The account override can survive multiple software upgrades. Once
+                // imported, the old directory is never consulted for that move again.
+                if (String.Equals(current.Source, previous, StringComparison.OrdinalIgnoreCase))
+                    return;
+                string old = previous.Length == 0 ? null : FindFolder(previous);
+                if (old != null)
+                {
+                    current = ReadPrevious(old);
+                    SaveRecent(existing, current.Recent, false);
+                }
+                current.Source = previous;
+                Save(existing, current, true);
+                return;
+            }
+            // Stage and verify both files before publishing the account directory.
+            // Its presence is the durable migration marker, even after a clear.
+            var initial = Source();
+            initial.Source = previous;
+            string stage = Path.Combine(root, "." + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stage);
+            try
+            {
+                Save(stage, initial, false);
+                SaveRecent(stage, initial.Recent, true);
+                var saved = Load(stage);
+                if (saved.OnLaunch != initial.OnLaunch ||
+                    !(saved.Backup ?? new byte[0]).SequenceEqual(initial.Backup ?? new byte[0]) ||
+                    !LoadRecent(stage).SequenceEqual(Filter(initial.Recent)))
+                    throw new IOException("新账户数据校验失败。");
+                Directory.Move(stage, Folder);
+            }
+            catch
+            {
+                File.Delete(Path.Combine(stage, Profile));
+                File.Delete(Path.Combine(stage, Recent));
+                Directory.Delete(stage);
+                throw;
+            }
+        }
+        private Record Read()
+        {
+            string folder = FindFolder(root);
+            return folder == null ? Source() : Load(folder);
+        }
+        private Record Writable()
+        {
+            string folder = FindFolder(root);
+            if (folder == null) throw new IOException("请先打开主程序迁移账户数据。");
+            return Load(folder);
+        }
+        internal byte[] ReadBackup() { return Read().Backup; }
+        internal void WriteBackup(byte[] bytes)
+        {
+            lock (ProfileGate)
+            {
+                var record = Writable();
+                record.Backup = bytes;
+                Save(Folder, record, true);
+            }
+        }
+        internal bool? CheckOnLaunch
+        {
+            get { return Read().OnLaunch; }
+            set
+            {
+                lock (ProfileGate)
+                {
+                    var record = Writable();
+                    record.OnLaunch = value;
+                    Save(Folder, record, true);
+                }
+            }
+        }
+        internal string[] ReadRecent()
+        {
+            string folder = FindFolder(root);
+            return folder == null ? Filter(Source().Recent) : LoadRecent(folder);
+        }
+        internal void WriteRecent(string[] rows)
+        {
+            string folder = FindFolder(root);
+            if (folder == null) throw new IOException("请先打开主程序迁移账户数据。");
+            SaveRecent(folder, rows, false);
+        }
+    }
+}

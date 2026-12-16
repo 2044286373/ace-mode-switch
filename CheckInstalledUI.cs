@@ -1,0 +1,627 @@
+using System;
+using System.Collections;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+
+internal static class CheckInstalledUI
+{
+    private static void Require(bool ok, string message)
+    {
+        if (!ok) throw new InvalidOperationException(message);
+    }
+    static void Pump()
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate { frame.Continue = false; }));
+        Dispatcher.PushFrame(frame);
+    }
+    static void Until(Func<bool> done)
+    {
+        var timer = Stopwatch.StartNew();
+        do
+        {
+            Pump();
+            if (done()) return;
+            Thread.Sleep(20);
+        } while (timer.ElapsedMilliseconds < 15000);
+        throw new TimeoutException("UI read timeout");
+    }
+    private static void Capture(Window window, string path, double scale)
+    {
+        Pump();
+        window.UpdateLayout();
+        var visual = (FrameworkElement)window.Content;
+        var bmp = new RenderTargetBitmap((int)Math.Ceiling(visual.ActualWidth * scale), (int)Math.Ceiling(visual.ActualHeight * scale), 96 * scale, 96 * scale, PixelFormats.Pbgra32);
+        var canvas = new DrawingVisual();
+        using (var g = canvas.RenderOpen())
+        {
+            var bounds = new Rect(0, 0, visual.ActualWidth, visual.ActualHeight);
+            g.DrawRectangle(window.Background, null, bounds);
+            g.DrawRectangle(new VisualBrush(visual) { Stretch = Stretch.None, AlignmentX=AlignmentX.Left, AlignmentY=AlignmentY.Top }, null, bounds);
+        }
+        bmp.Render(canvas);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bmp));
+        using (var file = File.Create(path + ".png")) encoder.Save(file);
+    }
+    private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+    private static object Field(object item, string name)
+    {
+        Type type = item.GetType();
+        var field = type.GetField(name,Private);
+        if (field != null) return field.GetValue(item);
+        var property = type.GetProperty(name,Private);
+        Require(property != null, "Missing " + type.Name + "." + name);
+        return property.GetValue(item,null);
+    }
+    private static void Put(object item, string name, object value)
+    {
+        var field = item.GetType().GetField(name,Private);
+        if (field != null) field.SetValue(item,value);
+        else item.GetType().GetProperty(name,Private).SetValue(item,value,null);
+    }
+    private static Color Tone(object ui, string brush)
+    {
+        var source = ui.GetType().GetField(brush,BindingFlags.NonPublic | BindingFlags.Static);
+        return ((SolidColorBrush)source.GetValue(null)).Color;
+    }
+    private static Color TextColor(TextBlock block)
+    {
+        return ((SolidColorBrush)block.Foreground).Color;
+    }
+    private static void CheckDetails(Window window, bool expanded)
+    {
+        var toggle = window.FindName("DetailsToggle") as Button;
+        var body = window.FindName("DetailsBody") as FrameworkElement;
+        Require(toggle != null && toggle.IsVisible && toggle.IsEnabled && body != null,
+            "No details disclosure on the compact page");
+        Require(body.IsVisible == expanded && (expanded || body.Visibility == Visibility.Collapsed),
+            "Details should be " + (expanded ? "expanded" : "collapsed"));
+        foreach (string key in new[] {"Live","Preview","ComponentSummary","History","Copy"})
+            Require(((FrameworkElement)window.FindName(key)).IsVisible == expanded, key + " outside disclosure");
+        foreach (string key in new[] {"Saved","Daily","China","Inspect","Count","Feedback"})
+            Require(((FrameworkElement)window.FindName(key)).IsVisible, key + " should remain visible");
+        Require(((Button)window.FindName("Apply")).IsVisible || ((Button)window.FindName("Restart")).IsVisible,
+            "Missing primary action");
+        Require(!String.IsNullOrWhiteSpace(((TextBlock)window.FindName("Saved")).Text),
+            "Missing saved state");
+    }
+    private static void ToggleDetails(Window window, bool expand)
+    {
+        CheckDetails(window,!expand);
+        var daily = (RadioButton)window.FindName("Daily");
+        var china = (RadioButton)window.FindName("China");
+        var apply = (Button)window.FindName("Apply");
+        var count = (TextBlock)window.FindName("Count");
+        bool? beforeDaily = daily.IsChecked, beforeAce = china.IsChecked;
+        bool beforeAction = apply.IsEnabled;
+        string beforeCount = count.Text;
+        ((Button)window.FindName("DetailsToggle")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Pump();
+        window.UpdateLayout();
+        CheckDetails(window,expand);
+        Require(beforeDaily == daily.IsChecked && beforeAce == china.IsChecked &&
+            beforeAction == apply.IsEnabled && beforeCount == count.Text,
+            "Opening details altered selection, preview, or availability");
+    }
+    private static void CheckCoverage(object ui, Window window)
+    {
+        var plan = Field(Field(ui,"state"),"Daily");
+        var coverage = (TextBlock)window.FindName("Coverage");
+        bool warning = (bool)Field(plan,"CoverageWarning");
+        int missing = ((string[])Field(plan,"InactiveMissing")).Length;
+        int residue = ((string[])Field(plan,"ResidualMissing")).Length;
+        bool hasNotice = warning || missing + residue != 0;
+        bool expanded = ((FrameworkElement)window.FindName("DetailsBody")).IsVisible;
+        Require((coverage.Visibility == Visibility.Visible) == hasNotice &&
+            coverage.IsVisible == (hasNotice && expanded), "Missing or stale component notice");
+        if (!hasNotice) return;
+        Require(TextColor(coverage) == Tone(ui,warning ? "Alert" : "Muted"), "Incorrect component notice color");
+        if (!warning && residue > 0) Require(coverage.Text.Contains(residue.ToString()) && coverage.Text.Contains("仅剩登记"),
+            "Residual registrations should have a separate count");
+        if (!warning && missing > 0) Require(coverage.Text.Contains(missing.ToString()) && coverage.Text.Contains("停止"),
+            "Missing-file notice should say how many entries are stopped");
+    }
+    private static void VerifyLastRow(StackPanel list)
+    {
+        DependencyObject parent = list;
+        while (parent != null && !(parent is ScrollViewer)) parent = VisualTreeHelper.GetParent(parent);
+        var scroller = parent as ScrollViewer;
+        Require(scroller != null, "Long list needs a scrollable parent");
+        var last = (FrameworkElement)list.Children[list.Children.Count - 1];
+        Require(last.IsVisible && last.ActualHeight > 0, "Last row not rendered");
+        last.BringIntoView();
+        Pump();
+        scroller.UpdateLayout();
+        double top = last.TranslatePoint(new Point(0,0),scroller).Y;
+        double bottom = last.TranslatePoint(new Point(0,last.ActualHeight),scroller).Y;
+        Require(top >= -1 && bottom > 0 && bottom <= scroller.ActualHeight + 1, "Last row is unreachable");
+        scroller.ScrollToTop();
+        Pump();
+    }
+    private static void VerifyPreview(object ui, Window window, bool daily)
+    {
+        object snapshot = Field(ui,"state");
+        object plan = Field(snapshot,daily ? "Daily" : "Ace");
+        int issues = ((IList)Field(plan,"Issues")).Count;
+        int edits = ((IList)Field(plan,"Edits")).Count;
+        var apply = (Button)window.FindName("Apply");
+        var count = (TextBlock)window.FindName("Count");
+        var preview = (StackPanel)window.FindName("Preview");
+        CheckDetails(window,false);
+        Require(count.IsVisible && !String.IsNullOrWhiteSpace(count.Text),"No preview count in compact view");
+        Require(apply.IsEnabled == (issues == 0 && edits > 0), "Apply must match inspected plan");
+        if (issues > 0) Require(count.Text == "暂不可用", "Issue flag missing");
+        else if (edits == 0) Require(count.Text == "无需更改", "No-op flag missing");
+        else
+        {
+            Require(count.Text == edits + " 项变更" && preview.Children.Count == edits + 1, "Truncated preview");
+            string expected = !daily ? "应用 ACE 模式" : (bool)Field(snapshot,"LegacyDaily") ? "重新应用日常模式" : "应用日常模式";
+            Require((string)apply.Content == expected, "Unexpected apply action");
+        }
+    }
+    // Modify only the in-memory snapshot after the last refresh. No apply or restart handlers are invoked.
+    private static void PreviewLegacy(object ui, Window window, string prefix)
+    {
+        Type type = ui.GetType();
+        Assembly asm = type.Assembly;
+        object snapshot = Field(ui,"state");
+        object plan = Field(snapshot,"Daily");
+        IList edits = (IList)Field(plan,"Edits");
+        edits.Clear();
+        ((IList)Field(plan,"Issues")).Clear();
+        var from = asm.GetType("LocalAceSwitch.Setting",true).GetMethod("From",BindingFlags.Static | BindingFlags.NonPublic);
+        for (int i=0;i<12;i++)
+        {
+            var edit = Activator.CreateInstance(asm.GetType("LocalAceSwitch.Edit",true),true);
+            var slot = Activator.CreateInstance(asm.GetType("LocalAceSwitch.Slot",true),true);
+            Put(slot,"Path","Test");
+            Put(slot,"Name",i == 0 ? "PausedComponents" : i == 1 ? "仅用于界面测试的长组件名称，用来验证自动换行" : "模拟组件 " + i);
+            Put(edit,"Slot",slot);
+            Put(edit,"Before",from.Invoke(null,new object[]{0}));
+            Put(edit,"After",from.Invoke(null,new object[]{1}));
+            edits.Add(edit);
+        }
+        Put(snapshot,"LegacyDaily",true);
+        Put(snapshot,"HasPause",false);
+        Put(snapshot,"Audit",null);
+        Put(ui,"selected",null);
+        type.GetMethod("Display",Private).Invoke(ui,new[]{snapshot});
+        type.GetMethod("SetBusy",Private).Invoke(ui,new object[]{false});
+        window.UpdateLayout();
+        Require(((RadioButton)window.FindName("Daily")).IsChecked == true && ((Border)window.FindName("LegacyNote")).IsVisible &&
+            !((Border)window.FindName("DailyBadge")).IsVisible && !((Button)window.FindName("Restart")).IsEnabled,
+            "Legacy state must offer review without claiming it has been applied");
+        VerifyPreview(ui,window,true);
+        ToggleDetails(window,true);
+        var preview = (StackPanel)window.FindName("Preview");
+        Require(ShowsText(preview,"自动保存") && ShowsText(preview,"模拟组件 11"), "Missing first or last edit");
+        Require(((FrameworkElement)preview.Children[1]).ActualHeight > 42, "Long component name should wrap");
+        Capture(window,prefix + "-legacy",1);
+        VerifyLastRow(preview);
+        ToggleDetails(window,false);
+        var review = (Window)type.GetMethod("ApplyWindow",Private).Invoke(ui,new[]{Field(ui,"selected"),plan});
+        PreviewWindow(review,prefix + "-daily-confirm",delegate(Window dialog)
+        {
+            Require(ShowsText(dialog,"退出使用 ACE 的游戏和启动器") && ShowsText(dialog,"重启") &&
+                ShowsText(dialog,"无法确认的组件保持不变") && ShowsText(dialog,"模拟组件 11"), "Incomplete confirmation");
+            var body = (ScrollViewer)((DockPanel)dialog.Content).Children[2];
+            VerifyLastRow((StackPanel)body.Content);
+        });
+        Require(edits.Count == 12 && (bool)Field(snapshot,"LegacyDaily"), "Review changed the old plan");
+        Put(snapshot,"LegacyDaily",false);
+        edits.Clear();
+        type.GetMethod("Display",Private).Invoke(ui,new[]{snapshot});
+        type.GetMethod("SetBusy",Private).Invoke(ui,new object[]{false});
+        VerifyPreview(ui,window,true);
+        Require(((Border)window.FindName("DailyBadge")).IsVisible && !((Border)window.FindName("LegacyNote")).IsVisible &&
+            !((Button)window.FindName("Apply")).IsEnabled, "Applied daily configuration should no longer prompt");
+        Console.WriteLine("PASS simulated legacy review, full 12-item preview, confirmation, saved state");
+        var audit = Activator.CreateInstance(asm.GetType("LocalAceSwitch.StartupAudit",true),true);
+        Put(audit,"Boot",Field(snapshot,"Boot"));
+        Put(audit,"Restart",true);
+        Put(snapshot,"Audit",audit);
+        type.GetMethod("Display",Private).Invoke(ui,new[]{snapshot});
+        type.GetMethod("SetBusy",Private).Invoke(ui,new object[]{false});
+        window.UpdateLayout();
+        Require(((Button)window.FindName("Restart")).IsVisible && ((Button)window.FindName("Restart")).IsEnabled &&
+            !((Button)window.FindName("Apply")).IsVisible && ((TextBlock)window.FindName("Saved")).Text.Contains("待重启"),
+            "Expected a single restart action after saving");
+        ToggleDetails(window,true);
+        ToggleDetails(window,false);
+        Put(snapshot,"Audit",null);
+        type.GetMethod("Display",Private).Invoke(ui,new[]{snapshot});
+        type.GetMethod("SetBusy",Private).Invoke(ui,new object[]{false});
+        Require(!((Button)window.FindName("Restart")).IsVisible, "Stale restart action");
+        Console.WriteLine("PASS simulated restart prompt clears after refresh");
+    }
+    private static void PreviewWindow(Window sheet, string path, Action<Window> verify = null)
+    {
+        sheet.ShowActivated = false;
+        sheet.ShowInTaskbar = false;
+        sheet.WindowStartupLocation = WindowStartupLocation.Manual;
+        sheet.Left = -22000;
+        sheet.Top = -22000;
+        sheet.Opacity = 0;
+        sheet.Show();
+        try
+        {
+            Capture(sheet,path,1);
+            if (verify != null) verify(sheet);
+        }
+        finally { sheet.Close(); }
+    }
+    private static bool ShowsText(DependencyObject visual, string words, Color? color = null)
+    {
+        var text = visual as TextBlock;
+        if (text != null && text.IsVisible && text.Text.Contains(words) &&
+            (!color.HasValue || TextColor(text) == color.Value)) return true;
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(visual); i++)
+            if (ShowsText(VisualTreeHelper.GetChild(visual,i),words,color)) return true;
+        return false;
+    }
+    // PreviewLegacy left a saved daily plan. Exercise only Display and the read-only
+    // health panel, changing the in-memory snapshot rather than machine settings.
+    private static void PreviewCoverage(object ui, Window window, string prefix)
+    {
+        var type = ui.GetType();
+        var snapshot = Field(ui,"state");
+        var daily = Field(snapshot,"Daily");
+        var components = Field(snapshot,"Components");
+        var saved = (TextBlock)window.FindName("Saved");
+        var feedback = (TextBlock)window.FindName("Feedback");
+        var dot = (System.Windows.Shapes.Ellipse)window.FindName("StatusDot");
+        var signal = (System.Windows.Shapes.Ellipse)window.FindName("Signal");
+        var muted = Tone(ui,"Muted");
+        var alert = Tone(ui,"Alert");
+        Require(alert != muted,"Alert and informational colors must differ");
+        Put(snapshot,"Driver","已停止");
+        Put(snapshot,"Tray","未运行");
+        Put(snapshot,"Helper",true);
+        Put(Field(snapshot,"Duplicates"),"Warning",false);
+        ((IList)Field(Field(snapshot,"Ace"),"Issues")).Clear();
+        Put(components,"Detail","模拟组件状态检查");
+        var inactive = new[] {"测试登记甲","测试登记乙","测试登记丙","测试登记丁"};
+        Action<bool,bool,bool,bool> render = delegate(bool missing, bool invalid, bool unknown, bool busy) {
+            Put(daily,"InactiveMissing",missing ? inactive : new string[0]);
+            Put(daily,"ResidualMissing",missing ? new[] { "测试残留项" } : new string[0]);
+            Put(daily,"CoverageWarning",invalid);
+            Put(daily,"WarningDetail",invalid ? "无法核实登记　测试登记戊" : "");
+            Put(components,"Unknown",unknown);
+            Put(components,"Busy",busy);
+            Put(components,"Summary",unknown ? "部分状态未知" : busy ? "ACE 仍有活动项" : "已识别项未见活动");
+            Put(components,"Warning",invalid || unknown || busy);
+            type.GetMethod("Display",Private).Invoke(ui,new[]{snapshot});
+            window.UpdateLayout();
+            CheckCoverage(ui,window);
+            bool warn = invalid || unknown || busy;
+            Require(saved.Text.Contains("需核对") == warn && (TextColor(saved) == alert) == warn &&
+                (((SolidColorBrush)dot.Fill).Color == alert) == warn &&
+                (((SolidColorBrush)signal.Fill).Color == alert) == warn,
+                "Saved status, indicator and health button must agree on severity");
+            Require(TextColor(feedback) == (warn ? alert : muted),"Incorrect feedback color");
+            string status = (string)Field(snapshot,"Status");
+            Require(status.Contains("需要核对") == warn,"Tray status and main window disagree");
+            Require(!((Button)window.FindName("Apply")).IsEnabled,"Coverage must not create an edit");
+        };
+        render(true,false,false,false);
+        Require(feedback.Text.Contains("4") && feedback.Text.Contains("停止") && feedback.Text.Contains("文件"),
+            "Informational feedback should explain missing files and stopped state");
+        Capture(window,prefix+"-inactive",1);
+        render(false,true,false,false);
+        render(true,true,false,false);
+        PreviewWindow((Window)type.GetMethod("ChecksWindow",Private).Invoke(ui,null),prefix+"-mixed-checks",delegate(Window dialog)
+        {
+            foreach (string name in inactive)
+                Require(ShowsText(dialog,name,muted),"An inactive item lost its gray detail line");
+            Require(ShowsText(dialog,"测试残留项",muted),"A residual item lost its gray detail line");
+            Require(ShowsText(dialog,"测试登记戊",alert),"An unresolved item lost its warning line");
+        });
+        render(true,false,true,false);
+        render(true,false,false,true);
+        render(false,false,false,false);
+        Require(!feedback.Text.Contains("登记找不到文件"),"Missing-file notice persisted after a clean refresh");
+        Console.WriteLine("PASS gray inactive entries, warning-only and mixed details, unknown status, clean refresh");
+    }
+    private static void PreviewUpdates(object ui, Window main, string prefix, bool dark)
+    {
+        var entry = main.FindName("Updates") as Button;
+        Require(entry != null && entry.IsVisible && entry.IsEnabled && entry.ActualWidth > 0 &&
+            (ShowsText(entry,"检查更新") || System.Windows.Automation.AutomationProperties.GetName(entry) == "检查更新" ||
+             Convert.ToString(entry.ToolTip).Contains("检查更新")), "Update entry missing or inaccessible");
+        // Only build the offline view. Never invoke the routed click or any check/download handler.
+        var factory = ui.GetType().GetMethod("UpdatePanel",Private,null,Type.EmptyTypes,null);
+        Require(factory != null, "Offline update panel factory missing");
+        var panel = factory.Invoke(ui,null) as Window;
+        Require(panel != null && !panel.IsVisible, "Expected an unopened update panel");
+        PreviewWindow(panel,prefix + (dark ? "-night-updates" : "-light-updates"),delegate(Window sheet)
+        {
+            Require(ShowsText(sheet,"当前版本"), "Update panel does not show current version");
+            Require(ShowsText(sheet,"组件识别规则") && ShowsText(sheet,"导入文件") &&
+                ShowsText(sheet,"更新规则"), "Missing signed rule controls");
+            Require(sheet.Title.Contains("检查更新") || ShowsText(sheet,"检查更新"), "Missing update heading or action");
+            var surface = sheet.Background as SolidColorBrush;
+            Require(surface != null && (surface.Color.G < 128) == dark, "Update panel theme mismatch");
+        });
+        Console.WriteLine("PASS offline update panel / " + (dark ? "dark" : "light"));
+    }
+    private static System.Collections.Generic.IEnumerable<Button> VerifyActions(DependencyObject visual)
+    {
+        var button = visual as Button;
+        if (button != null && (button.Content as string) == "校验") yield return button;
+        for (int i=0; i<VisualTreeHelper.GetChildrenCount(visual); i++)
+            foreach (var child in VerifyActions(VisualTreeHelper.GetChild(visual,i))) yield return child;
+    }
+    private static Button FindTemporaryTrayAction(DependencyObject node)
+    {
+        var button = node as Button;
+        if (button != null && (string)(button.Content as string) == "本次收至托盘") return button;
+        for (int i=0; i<VisualTreeHelper.GetChildrenCount(node); i++)
+        {
+            var found = FindTemporaryTrayAction(VisualTreeHelper.GetChild(node,i));
+            if (found != null) return found;
+        }
+        return null;
+    }
+    private static void CheckTemporaryTray(object ui,Window main,string prefix)
+    {
+        var restore = (Button)main.FindName("Restore");
+        Require(restore.IsEnabled && Field(ui,"tray") == null, "Unrequested tray or inaccessible settings");
+        bool clicked = false;
+        Exception failed = null;
+        main.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(delegate {
+            foreach (Window panel in main.OwnedWindows)
+            {
+                if (!panel.IsVisible || panel.Title != "设置与卸载") continue;
+                try
+                {
+                    panel.UpdateLayout();
+                    var hide = FindTemporaryTrayAction(panel);
+                    Require(hide != null && hide.IsEnabled && ShowsText(panel,"默认不在后台常驻"),"Temporary tray action missing");
+                    Capture(panel,prefix+"-settings",1);
+                    hide.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    clicked = true;
+                }
+                catch (Exception error) { failed=error; }
+                finally { if (panel.IsVisible) panel.Close(); }
+                break;
+            }
+        }));
+        restore.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (failed != null) throw failed;
+        Require(clicked && !main.IsVisible && Field(ui,"tray") != null,"Explicit tray action did not hide the tool");
+        ui.GetType().GetMethod("ShowExisting",Private).Invoke(ui,null);
+        Until(()=>main.IsVisible && !(bool)Field(ui,"busy"));
+        Require(Field(ui,"tray")==null && Field(ui,"icon")==null,"Icon survived restoring the main window");
+        Console.WriteLine("PASS settings > temporary tray > restore; no persistent tray icon");
+    }
+    private static int Run(string[] args)
+    {
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
+        string file = Path.GetFullPath(args[0]);
+        string prefix = args.Length > 1 ? args[1] : "ui";
+        var asm = Assembly.LoadFile(file);
+        var type = asm.GetType("LocalAceSwitch.ModeWindow",true);
+        var ui = Activator.CreateInstance(type, true);
+        var window = (Window)type.GetField("Window",Private).GetValue(ui);
+        window.ShowActivated = false;
+        window.ShowInTaskbar = false;
+        window.WindowStartupLocation = WindowStartupLocation.Manual;
+        window.Left = -22000;
+        window.Top = -22000;
+        window.Opacity = 0;
+        var daily = (RadioButton)window.FindName("Daily");
+        var china = (RadioButton)window.FindName("China");
+        var apply = (Button)window.FindName("Apply");
+        var restart = (Button)window.FindName("Restart");
+        var refresh = (Button)window.FindName("Refresh");
+        var live = (StackPanel)window.FindName("Live");
+        var badge = (Border)window.FindName("DailyBadge");
+        var count = (TextBlock)window.FindName("Count");
+        var feedback = (TextBlock)window.FindName("Feedback");
+        try
+        {
+            Require(!apply.IsEnabled && !restart.IsEnabled, "Actions enabled during startup");
+            window.Show();
+            Until(() => refresh.IsEnabled);
+            CheckDetails(window,false);
+            Require(live.Children.Count == 4, "Live data missing: " + feedback.Text);
+            object initial = Field(ui,"state");
+            object components = Field(initial,"Components");
+            string summaryText = (string)Field(components,"Summary");
+            string detail = (string)Field(components,"Detail");
+            Require(!String.IsNullOrWhiteSpace(summaryText) && ((TextBlock)window.FindName("ComponentSummary")).Text == summaryText,
+                "Missing live component summary");
+            CheckCoverage(ui,window);
+            bool legacy = (bool)Field(initial,"LegacyDaily");
+            string savedMode = Convert.ToString(initial.GetType().GetProperty("Saved",Private).GetValue(initial,null));
+            Require(((Border)window.FindName("LegacyNote")).IsVisible == legacy && badge.IsVisible == (!legacy && savedMode == "Daily"),
+                "Saved configuration and legacy prompt disagree");
+            Require(daily.IsChecked == (legacy || savedMode == "Daily") && china.IsChecked == (!legacy && savedMode == "Ace"),
+                "Initial selection does not match saved configuration");
+            Require(!legacy || !restart.IsEnabled, "Legacy configuration must not suggest restart");
+            daily.IsChecked = true;
+            VerifyPreview(ui,window,true);
+            Capture(window,prefix + "-daily",1);
+            Require(((Button)window.FindName("Inspect")).IsEnabled && ((Button)window.FindName("Restore")).IsEnabled, "Inspect / empty backup state");
+            PreviewWindow((Window)type.GetMethod("ChecksWindow",Private).Invoke(ui,null),prefix + "-checks",delegate(Window dialog)
+            {
+                Require(ShowsText(dialog,"配置读取权限") && ShowsText(dialog,"故障诊断"),"Missing diagnostic section");
+                Require(!String.IsNullOrWhiteSpace(detail) && ShowsText(dialog,detail) && ShowsText(dialog,summaryText),
+                    "Environment details incomplete");
+            });
+            Console.WriteLine("PASS health and installation checks");
+            string detected = (string)Field(components,"Discovery");
+            Put(components,"Discovery","测试候选组件 · 仅供核对");
+            type.GetMethod("Display",Private).Invoke(ui,new[]{initial});
+            Require(((TextBlock)window.FindName("Discovery")).IsVisible,"Discovery flag not visible");
+            PreviewWindow((Window)type.GetMethod("ChecksWindow",Private).Invoke(ui,null),prefix+"-discovery",delegate(Window dialog)
+            {
+                Require(ShowsText(dialog,"测试候选组件") && ShowsText(dialog,"疑似新组件"),"Missing discovery detail");
+            });
+            Put(components,"Discovery",detected);
+            type.GetMethod("Display",Private).Invoke(ui,new[]{initial});
+            Require(((TextBlock)window.FindName("Discovery")).IsVisible == !String.IsNullOrEmpty(detected),"Stale discovery");
+            Require(((Button)window.FindName("Backups")).IsEnabled,"Backup center inaccessible");
+            PreviewWindow((Window)type.GetMethod("BackupCenterWindow",Private).Invoke(ui,null),prefix + "-backups",delegate(Window dialog)
+            {
+                Require(ShowsText(dialog,"备份中心") && ShowsText(dialog,"原设置备份") &&
+                    ShowsText(dialog,"历史备份") && ShowsText(dialog,"SHA-256"),"Backup overview incomplete");
+                Require(ShowsText(dialog,"备份登记"),"Missing registration backup button");
+                if (args.Length > 2 && args[2] == "--verify-catalog")
+                {
+                    var buttons = new System.Collections.Generic.List<Button>(VerifyActions(dialog));
+                    Require(buttons.Count > 0,"Expected a backup with checksums");
+                    foreach (var b in buttons)
+                    {
+                        b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Until(() => b.IsEnabled);
+                        Require((b.Content as string) == "重新校验","Backup verification did not finish");
+                    }
+                    Require(ShowsText(dialog,"个文件均与清单一致"),"No verified file set");
+                    Capture(dialog,prefix + "-verified",1);
+                    Console.WriteLine("PASS verified backup UI action for " + buttons.Count + " sets");
+                    if (args.Length == 5)
+                    {
+                        // Installed test is read-only. Show the actual plan in a
+                        // non-modal window, then close it without invoking an action.
+                        const BindingFlags stat = BindingFlags.Static | BindingFlags.NonPublic;
+                        var reader = asm.GetType("LocalAceSwitch.BackupCatalog",true).GetMethod("Read",stat);
+                        var catalog = reader.Invoke(null,new object[] { new[]{args[3]} });
+                        object original = null;
+                        foreach (object entry in (IList)Field(catalog,"Items"))
+                            if ((string)Field(entry,"Name")==args[4]) original = entry;
+                        Require(original != null && ShowsText(dialog,"一键恢复"),"No local backup row");
+                        var planner = asm.GetType("LocalAceSwitch.RegistrationRecovery",true).GetMethod("Preview",stat);
+                        object plan = planner.Invoke(null,new[]{original});
+                        int eligible = (int)Field(plan,"Count");
+                        var previewWindow = (Window)type.GetMethod("RegistrationPreview",Private).Invoke(ui,new object[]{dialog,plan,true});
+                        PreviewWindow(previewWindow,prefix+"-restore-preview",delegate(Window sheet)
+                        {
+                            Require(ShowsText(sheet,"恢复登记预览") && ShowsText(sheet,"官方客户端") &&
+                                ShowsText(sheet,"补齐驱动文件") && ShowsText(sheet,"确认恢复")== (eligible>0),"Preview incomplete");
+                        });
+                        Console.WriteLine("PASS read-only installed preview, eligible " + eligible);
+                        var backupPlan = planner.Invoke(null,new object[]{ null });
+                        var backupWindow = (Window)type.GetMethod("RegistrationPreview",Private).Invoke(ui,new object[]{dialog,backupPlan,false});
+                        PreviewWindow(backupWindow,prefix+"-capture-preview",delegate(Window sheet)
+                        {
+                            Require(ShowsText(sheet,"备份登记预览") && ShowsText(sheet,"不会清理登记"),"Capture preview incomplete");
+                        });
+                    }
+                }
+            });
+            Console.WriteLine("PASS backup center and original settings are reachable");
+            var method = asm.GetType("LocalAceSwitch.GameStartup",true).GetMethod("Scan", BindingFlags.Static | BindingFlags.NonPublic);
+            var entries = method.Invoke(null,new object[] {null});
+            PreviewWindow((Window)type.GetMethod("GamesWindow",Private).Invoke(ui,new[]{entries}),prefix + "-games");
+            Console.WriteLine("PASS game list renders without launching a client");
+            Console.WriteLine("PASS current saved state and daily preview");
+            china.IsChecked = true;
+            VerifyPreview(ui,window,false);
+            Require(savedMode == "Ace" || !restart.IsEnabled, "Cannot restart for an unapplied selection");
+            var summary = (string)type.GetMethod("Report",Private).Invoke(ui,null);
+            Require((!apply.IsEnabled || summary.Contains("预览（尚未应用）")) && !summary.Contains(@":\") &&
+                summary.Contains("ACE 预启动驱动") && summary.Contains(summaryText) && !summary.Contains(detail),"Report summary");
+            Capture(window,prefix + "-china",1);
+            Capture(window,prefix + "-china150",1.5);
+            double originalHeight = window.Height;
+            var area = SystemParameters.WorkArea;
+            window.Left = area.Left + 5;
+            window.Top = Math.Max(area.Top,area.Bottom - originalHeight - 5);
+            Pump();
+            double originalTop = window.Top;
+            ToggleDetails(window,true);
+            Require(window.Height >= originalHeight && (area.Height < originalHeight + 20 ||
+                window.Top + window.Height <= area.Bottom + 1), "Details overflowed desktop");
+            Capture(window,prefix + "-expanded",1);
+            CheckCoverage(ui,window);
+            var changes = (StackPanel)window.FindName("Preview");
+            Require(live.Children.Count == 4 && changes.Children.Count > 0 &&
+                ShowsText((DependencyObject)window.FindName("DetailsBody"),summaryText),
+                "Expanded view lost runtime or change details");
+            VerifyLastRow(live);
+            VerifyLastRow(changes);
+            ToggleDetails(window,false);
+            Require(Math.Abs(window.Height-originalHeight)<1 && Math.Abs(window.Top-originalTop)<1,
+                "Folding details did not restore the window");
+            window.Left = window.Top = -22000;
+            VerifyPreview(ui,window,false);
+            Console.WriteLine("PASS compact view > details > collapse; state, actions and counts preserved");
+            var theme = asm.GetType("LocalAceSwitch.Theme",true);
+            var themeBinding = BindingFlags.Static | BindingFlags.NonPublic;
+            theme.GetField("ForceDark",themeBinding).SetValue(null,(bool?)true);
+            theme.GetMethod("Refresh",themeBinding).Invoke(null,null);
+            CheckDetails(window,false);
+            Capture(window,prefix + "-night",1);
+            PreviewWindow((Window)type.GetMethod("GamesWindow",Private).Invoke(ui,new[]{entries}),prefix + "-night-games");
+            PreviewUpdates(ui,window,prefix,true);
+            theme.GetField("ForceDark",themeBinding).SetValue(null,(bool?)false);
+            theme.GetMethod("Refresh",themeBinding).Invoke(null,null);
+            CheckDetails(window,false);
+            Capture(window,prefix + "-light",1);
+            PreviewWindow((Window)type.GetMethod("GamesWindow",Private).Invoke(ui,new[]{entries}),prefix + "-light-games");
+            PreviewUpdates(ui,window,prefix,false);
+            CheckTemporaryTray(ui,window,prefix);
+            Console.WriteLine("PASS forced theme changes in test process");
+            Console.WriteLine("PASS preflight, preview, safe report, restart locked while pending");
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Require(!refresh.IsEnabled && !apply.IsEnabled && !restart.IsEnabled, "No loading protection");
+            Until(() => refresh.IsEnabled);
+            Require(china.IsChecked == true, "Selection lost");
+            VerifyPreview(ui,window,false);
+            window.Width = window.MinWidth;
+            window.Height = 660;
+            Capture(window,prefix + "-small",1);
+            window.Height = window.MinHeight;
+            Pump();
+            window.UpdateLayout();
+            Require(apply.TranslatePoint(new Point(0,0),(UIElement)window.Content).Y + apply.ActualHeight <= ((FrameworkElement)window.Content).ActualHeight, "Cannot reach button");
+            Capture(window,prefix + "-minimum",1);
+            daily.IsChecked = true;
+            Require(daily.IsChecked == true && china.IsChecked != true, "Reselect daily profile");
+            VerifyPreview(ui,window,true);
+            Console.WriteLine("PASS refresh selection, minimum window, return to daily profile");
+            var state = type.GetField("state",Private).GetValue(ui);
+            var dailyPlan = state.GetType().GetField("Daily",Private).GetValue(state);
+            var chinaPlan = state.GetType().GetField("Ace",Private).GetValue(state);
+            chinaPlan.GetType().GetProperty("BackupTime",Private).SetValue(chinaPlan,(DateTime?)DateTime.Now,null);
+            PreviewWindow((Window)type.GetMethod("RecoveryWindow",Private).Invoke(ui,new[]{chinaPlan}),prefix + "-simulated-restore");
+            Console.WriteLine("PASS simulated recovery preview renders without committing");
+            window.Height = 700;
+            PreviewLegacy(ui,window,prefix);
+            PreviewCoverage(ui,window,prefix);
+            foreach (object plan in new[] { dailyPlan, chinaPlan })
+                plan.GetType().GetMethod("Check",Private).Invoke(plan, new object[] {false, "模拟检查失败，启动项已由其他程序占用，请核对系统设置。" });
+            type.GetMethod("Display",Private).Invoke(ui,new[]{state});
+            china.IsChecked = true;
+            Require(!apply.IsEnabled && !restart.IsEnabled && count.Text == "暂不可用" && !badge.IsVisible && live.Children.Count == 4, "Blocked state");
+            CheckDetails(window,false);
+            Require(!String.IsNullOrWhiteSpace(feedback.Text) && ((Button)window.FindName("Inspect")).IsEnabled,
+                "Blocked selection needs a visible explanation and diagnostic action");
+            Capture(window,prefix + "-blocked",1);
+            ToggleDetails(window,true);
+            Require(ShowsText((DependencyObject)window.FindName("Preview"),"模拟检查失败"),"No blocked reason in preview");
+            ToggleDetails(window,false);
+            Console.WriteLine("PASS blocked mixed settings preserve runtime details");
+        }
+        finally { window.Close(); app.Shutdown(); }
+        return 0;
+    }
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try { return Run(args); }
+        catch (Exception problem) { for (;problem!=null; problem=problem.InnerException) { Console.Error.WriteLine(problem.GetType().FullName); Console.Error.WriteLine(problem.Message); Console.Error.WriteLine(problem.StackTrace); } return 1; }
+    }
+}

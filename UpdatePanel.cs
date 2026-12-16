@@ -1,0 +1,315 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using Microsoft.Win32;
+
+namespace LocalAceSwitch
+{
+    internal sealed partial class ModeWindow
+    {
+        private const string PreferencePath = @"Software\LocalAceSwitch\Updates";
+        private CancellationTokenSource launchCheck;
+        private ReleaseInfo available;
+        private DateTime? lastCheck;
+        private bool launchCheckRegistered;
+        private static bool CheckOnLaunch()
+        {
+            try
+            {
+                if (InstallLocation.IsInstalled) return UserData.Current.CheckOnLaunch ?? true;
+                using (var key = Registry.CurrentUser.OpenSubKey(PreferencePath))
+                    return key == null || !Object.Equals(key.GetValue("OnLaunch"),0);
+            }
+            catch (Exception) { return false; }
+        }
+
+        private void RefreshTrayCaption()
+        {
+            if (tray == null) return;
+            string version = available == null ? "" : "新版 v" + available.Version;
+            if (trayUpdates != null)
+                trayUpdates.Text = available == null ? "检查更新…" : "发现" + version + "…";
+            string caption = "ACE 模式切换 · " + TrayStatus;
+            if (available != null) caption += " · " + version;
+            tray.Text = caption.Length > 63 ? caption.Substring(0,63) : caption;
+        }
+
+        private void ShowUpdateIndicator(ReleaseInfo info)
+        {
+            lastCheck = DateTime.Now;
+            available = info.IsNewer(UpdateClient.Current) ? info : null;
+            var button = Get<Button>("Updates");
+            button.Content = available == null ? "检查更新" : "发现新版";
+            button.ToolTip = available == null ? "检查更新并查看版本说明" : "可更新至 v" + info.Version;
+            if (available != null) button.Foreground = Accent;
+            else button.ClearValue(Control.ForegroundProperty);
+            RefreshTrayCaption();
+        }
+
+        internal void EnableUpdateCheck()
+        {
+            if (launchCheckRegistered || closed) return;
+            launchCheckRegistered = true;
+            Window.Closed += delegate
+            {
+                if (launchCheck != null) launchCheck.Cancel();
+                if (automaticRules != null) automaticRules.Cancel();
+            };
+            // Restoring the same window from the taskbar or tray is not a new launch.
+            RoutedEventHandler firstLoad = null;
+            firstLoad = delegate {
+                Window.Loaded -= firstLoad;
+                if (CheckOnLaunch()) AutoCheck();
+            };
+            Window.Loaded += firstLoad;
+        }
+
+        private async void AutoCheck()
+        {
+            if (closed || launchCheck != null) return;
+            AutomaticRuleCheck();
+            using (var check = new CancellationTokenSource())
+            {
+                launchCheck = check;
+                try
+                {
+                    var info = await Task.Run(() => UpdateClient.Check(check.Token));
+                    if (closed || check.IsCancellationRequested) return;
+                    ShowUpdateIndicator(info);
+                    if (available != null && tray != null && !Window.IsVisible)
+                    {
+                        tray.ShowBalloonTip(5000,"ACE 模式切换 · 发现新版 v" + info.Version,
+                            "右键托盘图标即可查看更新说明并选择下载。",System.Windows.Forms.ToolTipIcon.Info);
+                    }
+                }
+                catch (Exception)
+                {
+                    if (!closed && !check.IsCancellationRequested)
+                        Get<Button>("Updates").ToolTip = "未能检查更新，点击重试";
+                }
+                finally { launchCheck = null; }
+            }
+        }
+
+        private void ShowUpdates()
+        {
+            if (busy || applying || closed) return;
+            if (launchCheck != null) launchCheck.Cancel();
+            var panel = UpdatePanel();
+            EventHandler ready = null;
+            ready = delegate
+            {
+                panel.ContentRendered -= ready;
+                var check = (Button)panel.Tag;
+                if (panel.IsVisible && available == null && (check.Content as string) == "检查更新")
+                    check.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            };
+            panel.ContentRendered += ready;
+            panel.ShowDialog();
+        }
+
+        private static string FailureText(Exception error)
+        {
+            var web = error as WebException;
+            if (web != null && (web.Status == WebExceptionStatus.TrustFailure ||
+                web.Status == WebExceptionStatus.SecureChannelFailure))
+                return "无法验证更新站的安全连接，已停止更新。请检查系统时间和网络。";
+            if (web != null || error is TimeoutException || error.InnerException is System.Net.Sockets.SocketException)
+                return "无法连接更新站。请检查网络后重试，当前版本仍可使用。";
+            if (error is InvalidDataException || error is FormatException ||
+                error is System.Security.Cryptography.CryptographicException || error is ArgumentException)
+                return "更新文件未通过验证。已停止更新，请稍后重试。";
+            return "未能完成更新。请重试，或从下载页手动下载安装包。";
+        }
+
+        private Window UpdatePanel()
+        {
+            var content = new StackPanel();
+            var status = Line("软件更新",Ink,true);
+            var summary = Line("检查时只读取版本信息，发现新版后可自行选择下载。",Muted);
+            summary.Margin = new Thickness(0,4,0,0);
+            var bar = new ProgressBar { Height = 5, Foreground = Accent, Background = Divider,
+                Margin = new Thickness(0,10,0,0), Visibility = Visibility.Collapsed };
+            content.Children.Add(status);
+            content.Children.Add(summary);
+            content.Children.Add(bar);
+            var checkRow = new DockPanel { Margin = new Thickness(0,12,0,0) };
+            var recheck = Command("重新检查",delegate {});
+            recheck.Visibility = Visibility.Collapsed;
+            DockPanel.SetDock(recheck,Dock.Right);
+            var checkedAt = Line("本次打开后还未完成检查",Muted);
+            Action updateTime = delegate {
+                if (lastCheck.HasValue) checkedAt.Text = "上次成功检查　" + lastCheck.Value.ToString("MM-dd HH:mm:ss");
+            };
+            checkedAt.VerticalAlignment = VerticalAlignment.Center;
+            updateTime();
+            checkRow.Children.Add(recheck);
+            checkRow.Children.Add(checkedAt);
+            content.Children.Add(checkRow);
+            var options = new CheckBox { Content = "仅在打开软件时自动检查软件和规则更新", IsChecked = CheckOnLaunch(),
+                Foreground = Ink, Margin = new Thickness(0,18,0,0), VerticalContentAlignment = VerticalAlignment.Center };
+            content.Children.Add(options);
+            Note(content,"下次打开时生效。通过签名校验的规则会自动启用，安装新版软件仍需确认。不会上传本机配置或游戏清单。",false);
+            var source = Line("更新站　" + UpdateClient.Address.Host,Muted);
+            source.Margin = new Thickness(0,10,0,0);
+            content.Children.Add(source);
+            var panel = Sheet("检查更新","当前版本　v" + UpdateClient.Current.ToString(3) + "　·　Windows x64",content,null);
+            AddRulePanel(panel,content);
+            var buttons = (StackPanel)((DockPanel)panel.Content).Children[1];
+            var share = Command("复制下载页",delegate {},false);
+            share.ToolTip = "复制固定网址，方便发给朋友";
+            share.Margin = new Thickness(0,0,10,0);
+            share.Click += delegate {
+                try {
+                    Clipboard.SetText(new Uri(UpdateClient.Address,".").AbsoluteUri);
+                    share.Content = "已复制网址";
+                }
+                catch (Exception) { share.Content = "复制失败"; }
+            };
+            var action = Command("检查更新",delegate {},true);
+            action.Margin = new Thickness(10,0,0,0);
+            buttons.Children.Add(action);
+            panel.Tag = action;
+            var close = (Button)buttons.Children[0];
+            buttons.Children.Insert(0,share);
+            var stop = new CancellationTokenSource();
+            bool done = false, running = false;
+            ReleaseInfo release = null;
+            byte[] verified = null;
+            panel.Closed += delegate { done = true; verified = null; stop.Cancel(); if (!running) stop.Dispose(); };
+            options.Click += delegate
+            {
+                try
+                {
+                    if (InstallLocation.IsInstalled) UserData.Current.CheckOnLaunch = options.IsChecked == true;
+                    else
+                        using (var key = Registry.CurrentUser.CreateSubKey(PreferencePath))
+                            key.SetValue("OnLaunch",options.IsChecked == true ? 1 : 0,RegistryValueKind.DWord);
+                    if (options.IsChecked != true && automaticRules!=null) automaticRules.Cancel();
+                }
+                catch (Exception)
+                {
+                    options.IsChecked = CheckOnLaunch();
+                    MessageBox.Show(panel,"当前账户无法保存此选项。","检查更新",MessageBoxButton.OK,MessageBoxImage.Warning);
+                }
+            };
+            Action<ReleaseInfo> display = delegate(ReleaseInfo info)
+            {
+                release = available;
+                updateTime();
+                status.Foreground = Accent;
+                status.Text = release != null ? "发现新版 v" + info.Version :
+                    (info.Version.ToString(3) == UpdateClient.Current.ToString(3) ? "已是最新版本" : "当前版本高于站点版本");
+                summary.Text = "v" + info.Version + "　·　" + (info.Size / 1024.0).ToString("0.#") +
+                    " KB　·　版本签名已验证\n" + info.Notes;
+                action.Content = release != null ? "下载更新" : "重新检查";
+                recheck.Visibility = release == null ? Visibility.Collapsed : Visibility.Visible;
+            };
+            if (available != null) display(available);
+            recheck.Click += delegate
+            {
+                if (running || done || closed || busy || applying) return;
+                verified = null;
+                release = null;
+                recheck.Visibility = Visibility.Collapsed;
+                action.Content = "检查更新";
+                action.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            };
+            action.Click += async delegate
+            {
+                if (running || done || closed || busy || applying) return;
+                running = true;
+                action.IsEnabled = false;
+                recheck.IsEnabled = false;
+                close.Content = "取消";
+                bar.Visibility = Visibility.Visible;
+                bar.IsIndeterminate = release == null;
+                bar.Value = 0;
+                status.Foreground = Ink;
+                var token = stop.Token;
+                var retry = new Progress<int>(number => {
+                    if (done || closed || !running || verified != null) return;
+                    bar.Value = 0;
+                    status.Text = (release == null ? "正在重新检查" : "正在重新下载 v" + release.Version) +
+                        "　·　自动重试 " + number + "/" + UpdateClient.RetryLimit + "…";
+                });
+                try
+                {
+                    if (release == null)
+                    {
+                        status.Text = "正在检查更新…";
+                        summary.Text = "正在读取并验证版本信息。关闭窗口可取消。";
+                        var info = await Task.Run(() => UpdateClient.CheckWithRetry(token,retry));
+                        if (!done && !closed)
+                        {
+                            ShowUpdateIndicator(info);
+                            display(info);
+                        }
+                    }
+                    else
+                    {
+                        if (verified == null)
+                        {
+                            status.Text = "正在下载 v" + release.Version + "…";
+                            var progress = new Progress<int>(percent => {
+                                if (!done && running && verified == null)
+                                {
+                                    bar.Value = percent;
+                                    status.Text = "正在下载 v" + release.Version + "　" + percent + "%";
+                                }
+                            });
+                            var result = await Task.Run(() => UpdateClient.DownloadWithRetry(release,token,progress,retry));
+                            if (done || closed || token.IsCancellationRequested) return;
+                            verified = result;
+                        }
+                        if (done || closed || token.IsCancellationRequested) return;
+                        status.Text = "安装包校验通过";
+                        bar.Visibility = Visibility.Collapsed;
+                        string prompt = "已验证更新签名和安装包 SHA-256。\n\n将关闭本工具，打开 v" +
+                            release.Version + " 安装向导。升级保留设置，可分别选择程序和数据位置。\n\n现在继续吗？";
+                        if (MessageBox.Show(panel,prompt,"安装更新",MessageBoxButton.YesNo,
+                            MessageBoxImage.Question,MessageBoxResult.No) != MessageBoxResult.Yes)
+                        {
+                            status.Text = "安装包已验证，暂未安装";
+                            summary.Text = "保持此窗口打开即可继续安装 v" + release.Version + "，无需再次下载。关闭后将清除本次下载。";
+                            action.Content = "继续安装…";
+                            return;
+                        }
+                        if (done || closed || busy || applying || token.IsCancellationRequested) return;
+                        UpdateClient.StartInstallation(release,verified);
+                        panel.Close();
+                        Window.Close();
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (done || closed) return;
+                    status.Text = release == null ? "未能检查更新" : "未能完成更新";
+                    status.Foreground = Alert;
+                    summary.Text = FailureText(error);
+                    action.Content = "重新检查";
+                    verified = null;
+                    recheck.Visibility = Visibility.Collapsed;
+                    release = null;
+                }
+                finally
+                {
+                    running = false;
+                    if (done) stop.Dispose();
+                    else
+                    {
+                        close.Content = "关闭";
+                        bar.Visibility = Visibility.Collapsed;
+                        action.IsEnabled = true;
+                        recheck.IsEnabled = true;
+                    }
+                }
+            };
+            return panel;
+        }
+    }
+}

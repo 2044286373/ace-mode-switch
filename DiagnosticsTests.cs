@@ -1,0 +1,80 @@
+using System;
+using System.Drawing;
+using System.Linq;
+
+namespace LocalAceSwitch
+{
+    internal static class DiagnosticsTests
+    {
+        private static int count;
+        private static void Check(bool ok, string label)
+        {
+            if (!ok) throw new Exception(label);
+            count++;
+        }
+        private static Snapshot Sample(bool ace)
+        {
+            var s = new Snapshot {
+                Daily = new Plan(new SystemStore()), Ace = new Plan(new SystemStore()),
+                Components = new ComponentReport { Busy = ace },
+                Driver = ace ? "运行中" : "已停止", Tray = ace ? "运行中" : "未运行",
+                Helper = true, DriverFile = true, TrayFile = true, Duplicates = new DuplicateReport()
+            };
+            (ace ? s.Daily : s.Ace).Edits.Add(new Edit());
+            return s;
+        }
+        private static void Main()
+        {
+            var s = Sample(false);
+            Check(Diagnostics.Review(s,true).Tone == TrayTone.Daily,"daily color");
+            s.Daily.InactiveMissing = new[]{"old1","old2","old3","old4"};
+            Check(!Diagnostics.Review(s,true).Warning,"stale registrations must not warn");
+            s.Daily.CoverageWarning = true;
+            Check(Diagnostics.Review(s,true).Tone == TrayTone.Warning,"mixed coverage");
+            s = Sample(true);
+            s.Daily.Check(false,Engine.Occupied);
+            Check(Diagnostics.OnlyOccupied(s.Daily) && s.Report().Contains("暂有占用"),"ordinary activity not a configuration fault");
+            Check(Diagnostics.Review(s,true).Tone == TrayTone.Ace,"normal in-game activity");
+            s.Components.Unknown = true;
+            Check(Diagnostics.Review(s,true).Warning,"unknown");
+            s = Sample(false);
+            s.Components.Busy = true;
+            Check(Diagnostics.Review(s,true).Warning,"unexpected activity");
+            s.Components.Busy = false;
+            s.Duplicates.Warning = true;
+            s.Duplicates.Summary = "需要复核安装";
+            Check(Diagnostics.Review(s,true).Problems.Contains(s.Duplicates.Summary),"duplicates");
+            s = Sample(true);
+            s.Helper = false;
+            Check(Diagnostics.Review(s,true).Advice.Any(a=>a.Contains("安装包")),"missing helper");
+            s = Sample(false);
+            s.DriverFile = false;
+            Check(Diagnostics.Review(s,true).Advice.Any(a=>a.Contains("官方客户端")),"missing file");
+            s.AccessDenied = true;
+            s.UnreadableFiles.Add("ACE-BOOT.sys");
+            Check(Diagnostics.Detail(s,@"未找到 C:\Example\ACE-BOOT.sys").Contains("无法读取"),"permission detail");
+            Check(s.ReportWithStatus("需复核").Contains("需复核"),"diagnostic report status");
+            var result = Diagnostics.Review(s,true);
+            Check(result.PermissionIssue && result.Problems.Any(x=>x.Contains("无法读取")) &&
+                result.Problems.All(x=>!x.Contains("未找到")),"access denied is distinct from not found");
+            Check(Diagnostics.ReadFailure(new Exception("test",new UnauthorizedAccessException())).Contains("管理员"),"nested access failure");
+            s = Sample(false);
+            Check(Diagnostics.Review(s,false).PermissionIssue,"limited rights");
+            s.Daily.Edits.Add(new Edit());
+            Check(Diagnostics.Review(s,true).Warning,"custom state");
+            s = Sample(false);
+            s.Ace.Check(false,"自启冲突");
+            Check(Diagnostics.Review(s,true).Warning,"configuration issue");
+            foreach (TrayTone tone in Enum.GetValues(typeof(TrayTone)))
+            using (Icon icon = TrayArtwork.Create(tone))
+            using (Bitmap bmp = icon.ToBitmap())
+            {
+                Color c = bmp.GetPixel(8,16);
+                Check(c.A > 200 && (tone == TrayTone.Warning ? c.R > 220 && c.G > 180 && c.B < 100 :
+                    tone == TrayTone.Ace ? c.B > c.G && c.G > c.R :
+                    tone != TrayTone.Daily || c.G > c.B && c.G > c.R),"icon pixels " + tone);
+            }
+            Console.WriteLine("PASS " + count + " diagnostics and native icon checks");
+        }
+    }
+}

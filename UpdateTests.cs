@@ -1,0 +1,361 @@
+using System;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+namespace LocalAceSwitch
+{
+    // Entirely in memory. The addresses are parsed only. Neither private key is
+    // persisted, and no fixture is an actual Windows Installer package.
+    internal static class UpdateTests
+    {
+        private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly byte[] Package = Utf8.GetBytes("Simulated MSI payload\n" + new string('x', 8192));
+        private const string Notes = "修复启动检查，保留用户配置。";
+        private const string Current = "4.1.0";
+        private const int MaxSize = 32 * 1024 * 1024;
+        private static int assertions;
+
+        private static void Require(bool valid, string test)
+        {
+            if (!valid) throw new InvalidOperationException("FAILED: " + test);
+            assertions++;
+        }
+
+        private static void Reject(Action action, string test)
+        {
+            try { action(); }
+            catch (Exception) { assertions++; return; }
+            throw new InvalidOperationException("Accepted invalid input: " + test);
+        }
+
+        private static RSACryptoServiceProvider NewKey()
+        {
+            // PROV_RSA_AES supports SHA-256 on .NET Framework 4.8.
+            var parameters = new CspParameters(24) { Flags = CspProviderFlags.CreateEphemeralKey };
+            return new RSACryptoServiceProvider(2048, parameters) { PersistKeyInCsp = false };
+        }
+
+        private static string Digest(byte[] bytes)
+        {
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
+        }
+
+        private static string FileFor(string version)
+        {
+            return "ACE-Mode-Switch-" + version + "-x64.msi";
+        }
+
+        private static string[] Fields(string version = Current, string notes = Notes)
+        {
+            return new[] {
+                "ACE-MODE-X64-V1", version, FileFor(version),
+                Package.Length.ToString(CultureInfo.InvariantCulture), Digest(Package),
+                Convert.ToBase64String(Utf8.GetBytes(notes))
+            };
+        }
+
+        private static byte[] Sign(RSACryptoServiceProvider key, string[] fields, string newline = "\n")
+        {
+            string body = String.Join(newline, fields) + newline;
+            byte[] signature = key.SignData(Utf8.GetBytes(body), CryptoConfig.MapNameToOID("SHA256"));
+            return Utf8.GetBytes(body + Convert.ToBase64String(signature) + newline);
+        }
+
+        private static void Addresses()
+        {
+            foreach (string text in new[] {
+                "https://raw.githubusercontent.com/example/ace-switch/main/stable/latest.txt",
+                "https://updates.example.com:443/channel_1/v4.1-x64/latest.txt"
+            })
+            {
+                Uri parsed = UpdateFeed.ParseAddress(text);
+                Require(parsed != null && parsed.IsAbsoluteUri && parsed.Scheme == "https" &&
+                    parsed.Port == 443 && parsed.AbsoluteUri == new Uri(text).AbsoluteUri,
+                    "Valid public HTTPS feed was changed");
+            }
+            foreach (string text in new[] {
+                null, "", " ", "latest.txt", "//updates.example.com/v/latest.txt",
+                "http://updates.example.com/v/latest.txt", "ftp://updates.example.com/v/latest.txt",
+                "file:///C:/Updates/latest.txt", "https://updates.example.com:8443/v/latest.txt",
+                "https://someone:password@updates.example.com/v/latest.txt",
+                "https://updates.example.com@other.example.com/v/latest.txt",
+                "https://updates.example.com/v/latest.txt?query=1", "https://updates.example.com/v/latest.txt#frag",
+                "https://localhost/v/latest.txt", "https://server/v/latest.txt",
+                "https://127.0.0.1/v/latest.txt", "https://10.0.0.1/v/latest.txt",
+                "https://8.8.8.8/v/latest.txt", "https://[::1]/v/latest.txt", "https://2130706433/v/latest.txt",
+                "https://updates.example.com/v/other.txt", "https://updates.example.com/v/latest.txt/other",
+                "https://updates.example.com/v/./latest.txt", "https://updates.example.com/v/../latest.txt",
+                "https://updates.example.com/v/%2e%2e/latest.txt", "https://updates.example.com/v%2flatest.txt",
+                @"https://updates.example.com/v\latest.txt", "https://updates.example.com/release candidate/latest.txt",
+                "https://updates.example.com/版本/latest.txt", "https://updates.example.com/v;new/latest.txt"
+            })
+                Reject(() => UpdateFeed.ParseAddress(text), "unsafe feed URI " + text);
+            Console.WriteLine("PASS public address allowlist, private hosts and URI normalization");
+        }
+
+        private static void VerifyGood(RSACryptoServiceProvider key, string publicKey)
+        {
+            var info = UpdateFeed.Verify(Sign(key,Fields()), publicKey);
+            Require(info.Version.Equals(new Version(4,1,0)) && info.FileName == FileFor(Current) &&
+                info.Size == Package.Length && info.Sha256 == Digest(Package) && info.Notes == Notes,
+                "Signed manifest fields did not round-trip");
+            Require(info.IsNewer(new Version(4,0,65535,100)) &&
+                !info.IsNewer(new Version(4,1,0)) && !info.IsNewer(new Version(4,1,0,0)) &&
+                !info.IsNewer(new Version(4,1,0,99)) && !info.IsNewer(new Version(4,1,1,0)),
+                "Only the first three version fields may affect availability");
+            var patch = UpdateFeed.Verify(Sign(key,Fields("4.1.10","新")),publicKey);
+            Require(patch.IsNewer(new Version(4,1,9,999)) && !patch.IsNewer(new Version(4,2,0)),
+                "Patch numbers must be compared numerically");
+            var upper = Fields("255.255.65535",new string('测',400));
+            upper[3] = MaxSize.ToString(CultureInfo.InvariantCulture);
+            var max = UpdateFeed.Verify(Sign(key,upper),publicKey);
+            Require(max.Size == MaxSize && max.Notes.Length == 400, "Valid size and UTF-8 text boundaries");
+            Console.WriteLine("PASS signed metadata, numeric version comparison and inclusive upper boundaries");
+        }
+
+        private static void VerifyEnvelope(RSACryptoServiceProvider key, string publicKey)
+        {
+            byte[] signed = Sign(key,Fields());
+            string text = Utf8.GetString(signed);
+            string[] lines = text.Split('\n');
+            Require(lines.Length == 8 && lines[7] == "", "Test fixture requires seven LF-terminated lines");
+            Reject(() => UpdateFeed.Verify(null,publicKey),"null manifest");
+            Reject(() => UpdateFeed.Verify(new byte[0],publicKey),"empty manifest");
+            Reject(() => UpdateFeed.Verify(signed,"<RSAKeyValue/>"),"empty verification key");
+            using (var second = NewKey())
+            {
+                string wrongKey = second.ToXmlString(false);
+                Reject(() => UpdateFeed.Verify(signed,wrongKey),"different RSA public key");
+            }
+            // Each modified body remains valid-looking. Only the signature proves
+            // which bytes the publisher actually authorized.
+            string[] altered = (string[])lines.Clone();
+            altered[1] = "4.9.0";
+            altered[2] = FileFor(altered[1]);
+            Reject(() => UpdateFeed.Verify(Utf8.GetBytes(String.Join("\n",altered)),publicKey),"unsigned version and name");
+            foreach (int field in new[] { 3,4,5,6 })
+            {
+                altered = (string[])lines.Clone();
+                if (field == 3) altered[field] = "123";
+                else if (field == 4) altered[field] = new string('A',64);
+                else if (field == 5) altered[field] = Convert.ToBase64String(Utf8.GetBytes("替换说明"));
+                else
+                {
+                    byte[] signature = Convert.FromBase64String(altered[field]);
+                    signature[0] ^= 1;
+                    altered[field] = Convert.ToBase64String(signature);
+                }
+                byte[] tampered = Utf8.GetBytes(String.Join("\n",altered));
+                Reject(() => UpdateFeed.Verify(tampered,publicKey),"modified field " + field);
+            }
+            foreach (string malformed in new[] {
+                "\uFEFF" + text, text.TrimEnd('\n'), text + "\n", text + "unexpected\n",
+                text.Replace("\n","\r\n"), text.Replace(lines[6],"not a signature"),
+                text.Replace(lines[6],lines[6].Insert(8," ")), "<html>Service unavailable</html>\n"
+            })
+            {
+                byte[] data = Utf8.GetBytes(malformed);
+                Reject(() => UpdateFeed.Verify(data,publicKey),"malformed signed envelope");
+            }
+            byte[] signedCrLf = Sign(key,Fields(),"\r\n");
+            Reject(() => UpdateFeed.Verify(signedCrLf,publicKey),"correctly signed but noncanonical CRLF envelope");
+            Console.WriteLine("PASS key mismatch, payload tampering, framing and signature encoding");
+        }
+
+        private static void VerifyBadFields(RSACryptoServiceProvider key,string publicKey)
+        {
+            // Sign the intentionally invalid metadata to exercise validation behind
+            // the signature check, not just rejection of unauthenticated data.
+            Action<int,string> invalid = delegate(int slot,string input)
+            {
+                var rows = Fields();
+                rows[slot] = input;
+                byte[] bytes = Sign(key,rows);
+                Reject(() => UpdateFeed.Verify(bytes,publicKey),"signed field " + slot + " (" + input.Length + " chars)");
+            };
+            invalid(0,"ACE-MODE-X86-V1");
+            invalid(0,"ACE-MODE-X64-V2");
+            foreach (string version in new[] { "4", "4.1", "4.1.0.5", "04.1.0", "4.01.0", "4.1.00",
+                "4.1.-1", "4.1.+1", "4.1.0-beta", "4.1.0 ", "256.0.0", "4.256.0", "4.1.65536" })
+            {
+                byte[] bytes = Sign(key,Fields(version));
+                Reject(() => UpdateFeed.Verify(bytes,publicKey),"MSI version " + version);
+            }
+            string name = FileFor(Current);
+            foreach (string filename in new[] { "../" + name, @"..\" + name, "https://example.com/" + name,
+                FileFor("4.1.1"), name + ".exe", name + " /quiet", name.Replace("x64","arm64"), " " + name })
+                invalid(2,filename);
+            foreach (string size in new[] { "", "0", "-1", "1.5", "1e5", "33554433", "18446744073709551616" })
+                invalid(3,size);
+            foreach (string hash in new[] { new string('A',63), new string('A',65), new string('Z',64), new string('a',64) })
+                invalid(4,hash);
+            foreach (string note in new[] { "", new string('文',401), "A\u0000B", "A\nB", "A\rB", "A\tB", "A\u007fB" })
+                invalid(5,Convert.ToBase64String(Utf8.GetBytes(note)));
+            invalid(5,Convert.ToBase64String(new byte[] { 0xC3,0x28 }));
+            invalid(5,"not*base64");
+            invalid(5,"Y Q==");
+            invalid(5,"YR==");
+            Console.WriteLine("PASS correctly signed invalid product, version, file name, size, hash and UTF-8 notes");
+        }
+
+        private static void PackageChecks(RSACryptoServiceProvider key,string publicKey)
+        {
+            var info = UpdateFeed.Verify(Sign(key,Fields()),publicKey);
+            using (var valid = new MemoryStream(Package,false))
+                UpdateFeed.VerifyPackage(valid,info);
+            var changed = (byte[])Package.Clone();
+            changed[changed.Length / 2] ^= 1;
+            var shortData = new byte[Package.Length-1];
+            Array.Copy(Package,shortData,shortData.Length);
+            var longData = new byte[Package.Length+1];
+            Array.Copy(Package,longData,Package.Length);
+            foreach (byte[] bytes in new[] { changed,shortData,longData,new byte[0] })
+                using (var stream = new MemoryStream(bytes,false))
+                    Reject(() => UpdateFeed.VerifyPackage(stream,info),"package length or hash");
+            // A valid signature and a matching hash cannot compensate for a false size.
+            string[] wrongLength = Fields();
+            wrongLength[3] = (Package.Length + 1).ToString(CultureInfo.InvariantCulture);
+            var inconsistent = UpdateFeed.Verify(Sign(key,wrongLength),publicKey);
+            using (var stream = new MemoryStream(Package,false))
+                Reject(() => UpdateFeed.VerifyPackage(stream,inconsistent),"hash matched but declared size differed");
+            Console.WriteLine("PASS original, changed, truncated, oversized and length-inconsistent package streams");
+        }
+
+        private sealed class RetryLog : IProgress<int>
+        {
+            internal int Count;
+            public void Report(int number)
+            {
+                Require(number == ++Count && Count <= 2,"unexpected retry notice");
+            }
+        }
+
+        private static void RetryChecks()
+        {
+            foreach (int code in new[] { 408,429,500,502,503,504 })
+                Require(UpdateClient.TemporaryHttpStatus(code),"temporary HTTP status " + code);
+            foreach (int code in new[] { 200,301,302,307,308,400,401,403,404,407,410,413,501,505 })
+                Require(!UpdateClient.TemporaryHttpStatus(code),"permanent HTTP status " + code);
+
+            int calls = 0, waits = 0;
+            var log = new RetryLog();
+            var result = UpdateClient.FetchWithRetry(delegate {
+                if (++calls == 1) throw new TimeoutException();
+                if (calls == 2) throw new IOException("test",new SocketException((int)SocketError.ConnectionReset));
+                return Package;
+            },CancellationToken.None,log,delay => {
+                Require(delay == TimeSpan.FromSeconds(++waits),"incorrect retry delay");
+            });
+            Require(calls == 3 && waits == 2 && log.Count == 2 && result == Package,"failed to recover on third GET");
+
+            calls = waits = 0;
+            var failure = new WebException("test",WebExceptionStatus.ConnectFailure);
+            try
+            {
+                UpdateClient.FetchWithRetry(delegate { calls++; throw failure; },
+                    CancellationToken.None,null,delegate { waits++; });
+                throw new InvalidOperationException("network failure was ignored");
+            }
+            catch (WebException error)
+            {
+                Require(error == failure && calls == 3 && waits == 2,"retry bound or last error lost");
+            }
+
+            foreach (var error in new Exception[] {
+                new WebException("test",WebExceptionStatus.TrustFailure),
+                new WebException("test",WebExceptionStatus.SecureChannelFailure),
+                new WebException("test",WebExceptionStatus.ProtocolError),
+                new WebException("test",WebExceptionStatus.RequestCanceled),
+                new WebException("test",new System.Security.Authentication.AuthenticationException(),
+                    WebExceptionStatus.ReceiveFailure,null),
+                new InvalidDataException(),new FormatException(),new CryptographicException(),
+                new IOException(),new UnauthorizedAccessException()
+            })
+            {
+                calls = waits = 0;
+                Reject(() => UpdateClient.FetchWithRetry(delegate { calls++; throw error; },
+                    CancellationToken.None,null,delegate { waits++; }),"permanent error");
+                Require(calls == 1 && waits == 0,"retry on permanent error " + error.GetType().Name);
+            }
+            Console.WriteLine("PASS temporary failures, 1/2 second backoff, retry notices, limits and TLS rejection");
+        }
+
+        private static void CancelChecks()
+        {
+            for (int stage = 0; stage <= 2; stage++)
+            using (var stop = new CancellationTokenSource())
+            {
+                int calls = 0, waits = 0;
+                if (stage == 0) stop.Cancel();
+                try
+                {
+                    UpdateClient.FetchWithRetry(delegate {
+                        calls++;
+                        if (stage == 1) stop.Cancel();
+                        throw new TimeoutException();
+                    },stop.Token,null,delegate { waits++; stop.Cancel(); });
+                    throw new InvalidOperationException("cancellation was ignored");
+                }
+                catch (OperationCanceledException)
+                {
+                    Require(calls == (stage == 0 ? 0 : 1) && waits == (stage == 2 ? 1 : 0),
+                        "cancelled operation started another request");
+                }
+            }
+            Console.WriteLine("PASS cancellation before GET, during transport and during backoff");
+        }
+
+        private static void VerificationStops(RSACryptoServiceProvider key,string publicKey)
+        {
+            byte[] manifest = Sign(key,Fields());
+            var info = UpdateFeed.Verify(manifest,publicKey);
+            manifest[0] ^= 1;
+            var changed = (byte[])Package.Clone();
+            changed[0] ^= 1;
+            foreach (byte[] input in new[] { manifest,changed,new byte[Package.Length-1],new byte[Package.Length+1] })
+            {
+                int calls = 0, waits = 0;
+                Reject(() => UpdateClient.FetchWithRetry(delegate {
+                    calls++;
+                    if (input == manifest) UpdateFeed.Verify(input,publicKey);
+                    else using (var stream = new MemoryStream(input,false)) UpdateFeed.VerifyPackage(stream,info);
+                    return input;
+                },CancellationToken.None,null,delegate { waits++; }),"bad signature, hash or size accepted");
+                Require(calls == 1 && waits == 0,"tried to recover from an integrity error");
+            }
+            Console.WriteLine("PASS verification failures never trigger automatic retry");
+        }
+
+        internal static int Main()
+        {
+            try
+            {
+                Addresses();
+                RetryChecks();
+                CancelChecks();
+                using (var key = NewKey())
+                {
+                    string publicKey = key.ToXmlString(false);
+                    VerifyGood(key,publicKey);
+                    VerifyEnvelope(key,publicKey);
+                    VerifyBadFields(key,publicKey);
+                    PackageChecks(key,publicKey);
+                    VerificationStops(key,publicKey);
+                }
+                Console.WriteLine("PASS {0} checks plus original in-memory package verification",assertions);
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error);
+                return 1;
+            }
+        }
+    }
+}
