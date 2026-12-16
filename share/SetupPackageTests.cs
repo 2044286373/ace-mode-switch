@@ -22,7 +22,6 @@ internal static class SetupPackageTests
                 cached = path;
                 Need(File.Exists(path) && Path.GetExtension(path) == ".msi");
                 Need(new FileInfo(path).Length == package.Length);
-                Need(SetupPackage.Command(path) == "/i \"" + path + "\" /norestart");
                 uint database;
                 uint open = MsiOpenDatabaseW(path, IntPtr.Zero, out database);
                 if (open != 0) throw new Exception("Windows Installer failed to read cached MSI, code " + open);
@@ -31,13 +30,45 @@ internal static class SetupPackageTests
             });
             Need(code == result && cached != null && !File.Exists(cached) && !Directory.Exists(Path.GetDirectoryName(cached)));
         }
-        Need(SetupPackage.Command(@"D:\新 文件夹\安装包.msi") == "/i \"D:\\新 文件夹\\安装包.msi\" /norestart");
+        Need(SetupPackage.Command(@"D:\新 文件夹\安装包.msi",@"D:\新 文件夹\MSI.log") ==
+            "/i \"D:\\新 文件夹\\安装包.msi\" /norestart /Liweamo! \"D:\\新 文件夹\\MSI.log\"");
+        int attempts = 0;
+        try
+        {
+            SetupPackage.Run(new MemoryStream(package),expected,delegate { ++attempts; throw new IOException("start"); });
+            throw new Exception("Unexpected retry");
+        }
+        catch (IOException ex) { Need(ex.Message == "start" && attempts == 1); }
         byte[] changed = (byte[])package.Clone();
         changed[changed.Length-1] ^= 1;
         bool blocked = false;
         try { SetupPackage.Run(new MemoryStream(changed),expected,delegate { throw new Exception("Unexpected launch"); }); }
         catch (InvalidDataException) { blocked=true; }
         Need(blocked);
+        string temp = Environment.GetEnvironmentVariable("TEMP"), tmp = Environment.GetEnvironmentVariable("TMP");
+        try
+        {
+            // A regular file as TEMP reproduces a broken temporary directory without touching its ACL.
+            string invalid = Path.GetFullPath(args[0]);
+            Environment.SetEnvironmentVariable("TEMP",invalid);
+            Environment.SetEnvironmentVariable("TMP",invalid);
+            int calls = 0;
+            string folder = null;
+            int code = SetupPackage.Run(new MemoryStream(package),expected,delegate(string path) {
+                ++calls;
+                folder = Path.GetDirectoryName(path);
+                Need(File.Exists(path) && !folder.StartsWith(invalid,StringComparison.OrdinalIgnoreCase));
+                return 1603;
+            });
+            Need(calls == 1 && code == 1603 && !Directory.Exists(folder));
+            Need(Environment.GetEnvironmentVariable("TEMP") == invalid);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TEMP",temp);
+            Environment.SetEnvironmentVariable("TMP",tmp);
+        }
+        Console.WriteLine("PASS invalid TEMP fallback, no second install on failure, cleanup.");
         Console.WriteLine("PASS Windows Installer read the locked file, cancel/error/restart codes, no leftovers, spaces and Unicode, changed package rejected.");
         return 0;
     }

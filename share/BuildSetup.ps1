@@ -57,7 +57,7 @@ internal static class PackageInfo {
     $options = @('/nologo','/target:winexe','/platform:x64','/optimize+','/warnaserror+','/codepage:65001',
         '/r:System.Windows.Forms.dll',"/win32icon:$root\AceSwitch.ico","/win32manifest:$PSScriptRoot\SetupLauncher.manifest",
         "/out:$pending","/resource:$($package.FullName),Setup.msi",$metadata,
-        "$PSScriptRoot\SetupLauncher.cs","$PSScriptRoot\SetupPackage.cs")
+        "$PSScriptRoot\SetupLauncher.cs","$PSScriptRoot\SetupPackage.cs","$PSScriptRoot\SetupResult.cs")
     & $compiler @options
     if ($LASTEXITCODE) { throw '安装程序编译失败。' }
     if ($signed) {

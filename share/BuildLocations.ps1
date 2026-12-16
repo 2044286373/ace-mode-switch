@@ -1,18 +1,18 @@
 #requires -Version 7.4
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$cache = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\.tools\dtf-4.0.6'))
+$cache = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\.tools\dtf-5.0.2'))
 $bin = Join-Path $cache 'bin'
 [void][IO.Directory]::CreateDirectory($bin)
 $packages = @{
-    'wixtoolset.dtf.customaction' = 'C68E10871B61A3775B0DA578DAC030F822A62058D32152382C070BED25560786'
-    'wixtoolset.dtf.windowsinstaller' = 'BF013D52F9386FAB124F0CAF227FD70768B3EB15F93267DE43BEB36B21F95AF6'
+    'wixtoolset.dtf.customaction' = '0E0A762DB83E9DEA9AADB1C0EC3CB80A8757CEF1EFCA6D579682ABC2FA7D779A'
+    'wixtoolset.dtf.windowsinstaller' = '9AFBC9C8F0DD5BCB82F50055B5FEFF036E8BF28BD7F3FA8BD6442347B610CCA9'
 }
 foreach ($name in $packages.Keys) {
-    $file = "$name.4.0.6.nupkg"
+    $file = "$name.5.0.2.nupkg"
     $path = Join-Path $cache $file
     if (!(Test-Path -LiteralPath $path)) {
-        Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/$name/4.0.6/$file" -OutFile $path
+        Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/$name/5.0.2/$file" -OutFile $path
     }
     if ((Get-FileHash -LiteralPath $path).Hash -ne $packages[$name]) { throw "Bad NuGet digest: $name" }
     $archive = [IO.Compression.ZipFile]::OpenRead($path)

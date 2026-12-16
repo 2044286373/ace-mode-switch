@@ -69,6 +69,13 @@ try {
         $headers.IsDll -or !$headers.IsExe) {
         throw 'Expected a managed AMD64 Windows GUI executable.'
     }
+    # Read only native resources, excluding the embedded managed MSI payload.
+    $native = $headers.PEHeader.ResourceTableDirectory
+    $nativeBytes = $pe.GetSectionData($native.RelativeVirtualAddress).GetReader(0,$native.Size).ReadBytes($native.Size)
+    $manifest = [Text.Encoding]::UTF8.GetString($nativeBytes)
+    if ($manifest -cnotmatch '<requestedExecutionLevel\s+level="requireAdministrator"\s+uiAccess="false"\s*/>') {
+        throw 'The setup launcher must request Windows administrator approval.'
+    }
     # Inspect the manifest directly. Never load the assembly or run its entry point.
     $metadata = [Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
     if (!$metadata.IsAssembly -or $metadata.GetAssemblyDefinition().Version.ToString() -cne "$version.0" -or

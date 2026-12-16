@@ -4,8 +4,8 @@
 
 | NuGet 包 | 版本 | 许可证 |
 | --- | --- | --- |
-| [WixToolset.Dtf.CustomAction](https://www.nuget.org/packages/WixToolset.Dtf.CustomAction/4.0.6) | 4.0.6 | [Microsoft Reciprocal License](https://licenses.nuget.org/MS-RL) |
-| [WixToolset.Dtf.WindowsInstaller](https://www.nuget.org/packages/WixToolset.Dtf.WindowsInstaller/4.0.6) | 4.0.6 | [Microsoft Reciprocal License](https://licenses.nuget.org/MS-RL) |
+| [WixToolset.Dtf.CustomAction](https://www.nuget.org/packages/WixToolset.Dtf.CustomAction/5.0.2) | 5.0.2 | [Microsoft Reciprocal License](https://licenses.nuget.org/MS-RL) |
+| [WixToolset.Dtf.WindowsInstaller](https://www.nuget.org/packages/WixToolset.Dtf.WindowsInstaller/5.0.2) | 5.0.2 | [Microsoft Reciprocal License](https://licenses.nuget.org/MS-RL) |
 
 [WiX Toolset 源码](https://github.com/wixtoolset/wix) · [下载和校验脚本](share/BuildLocations.ps1)
 
