@@ -21,7 +21,7 @@ namespace LocalAceSwitch
         {
             var body = new StackPanel();
             var boxes = new List<CheckBox>();
-            bool launcherOnly = targets.Count == 1 && !targets[0].Game && !targets[0].Shared &&
+            bool launcherOnly = targets.Count == 1 && !targets[0].Game && !targets[0].Shared && !targets[0].OnlineOnly &&
                 state.Components.GameProcesses>0 &&
                 state.Components.CountAt(targets[0].Path)==state.Components.GameProcesses;
             bool optional = !CanAssist && targets.Count==1 && targets[0].Shared;
@@ -37,6 +37,7 @@ namespace LocalAceSwitch
                     var file = Line(System.IO.Path.GetFileName(target.Path) + "   ·   PID " + target.Pid,Muted);
                     file.FontSize = 12;
                     info.Children.Add(file);
+                    if (target.OnlineOnly) info.Children.Add(Line("在线适配　·　请确认后勾选",Muted));
                     var box = new CheckBox { Content=info, ToolTip=target.Path, IsChecked=launcherOnly,
                         VerticalContentAlignment=VerticalAlignment.Center, Margin=new Thickness(0,12,0,2),
                         Padding=new Thickness(7,0,0,0) };

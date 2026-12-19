@@ -13,14 +13,17 @@ namespace LocalAceSwitch
     {
         internal const int Limit = 16384;
         internal const string Header = "ACE-MODE-DISCOVERY-V1";
+        internal const string LauncherHeader = "ACE-MODE-LAUNCHERS-V1";
         internal readonly DiscoveryRules Rules;
+        internal readonly LauncherRules Launchers;
         internal readonly byte[] Bytes;
         internal readonly string Digest;
-        internal int Revision { get { return Rules.Revision; } }
+        internal int Revision { get { return Launchers==null ? Rules.Revision : Launchers.Revision; } }
 
-        private RuleDocument(DiscoveryRules rules,byte[] raw)
+        private RuleDocument(DiscoveryRules rules,LauncherRules launchers,byte[] raw)
         {
             Rules = rules;
+            Launchers = launchers;
             Bytes = raw;
             using (var sha = SHA256.Create()) Digest = BitConverter.ToString(sha.ComputeHash(raw)).Replace("-","");
         }
@@ -39,11 +42,34 @@ namespace LocalAceSwitch
         // Reject noncanonical encodings before interpreting any data as rules.
         internal static RuleDocument Verify(byte[] raw,string key)
         {
+            return VerifyChannel(raw,key,false);
+        }
+
+        internal static RuleDocument VerifyLaunchers(byte[] raw,string key)
+        {
+            return VerifyChannel(raw,key,true);
+        }
+
+        internal static string LauncherText(byte[] raw)
+        {
+            Require(raw!=null && raw.Length>0 && raw.Length<=Limit);
+            try
+            {
+                string text=new UTF8Encoding(false,true).GetString(raw);
+                Require(text.IndexOf('\uFEFF')<0);
+                return text;
+            }
+            catch (DecoderFallbackException) { throw new InvalidDataException("启动器规则须为有效的 UTF-8。"); }
+        }
+
+        private static RuleDocument VerifyChannel(byte[] raw,string key,bool launchers)
+        {
             Require(raw != null && raw.Length > 0 && raw.Length <= Limit);
             raw = (byte[])raw.Clone();
-            Require(raw.All(b => b == 10 || (b >= 32 && b <= 126)));
-            var lines = Encoding.ASCII.GetString(raw).Split('\n');
-            Require(lines.Length >= 5 && lines.Length <= 100 && lines[lines.Length-1] == "" && lines[0] == Header);
+            Require(raw.All(b => b == 10 || (b >= 32 && b != 127 && (launchers || b <= 126))));
+            var lines = (launchers ? LauncherText(raw) : Encoding.ASCII.GetString(raw)).Split('\n');
+            Require(lines.Length >= 5 && lines.Length <= 100 && lines[lines.Length-1] == "" &&
+                lines[0] == (launchers ? LauncherHeader : Header));
             string encoded = lines[lines.Length-2];
             byte[] signature;
             try { signature = Convert.FromBase64String(encoded); }
@@ -60,6 +86,8 @@ namespace LocalAceSwitch
             int rev;
             Require(Int32.TryParse(lines[1],NumberStyles.None,CultureInfo.InvariantCulture,out rev) && rev>0 &&
                 rev.ToString(CultureInfo.InvariantCulture)==lines[1]);
+            if (launchers)
+                return new RuleDocument(null,LauncherRules.Parse(rev,lines.Skip(2).Take(lines.Length-4).ToArray()),raw);
             var names=new List<string>();
             var prefixes=new List<string>();
             var folders=new List<string>();
@@ -82,7 +110,7 @@ namespace LocalAceSwitch
                         throw new InvalidDataException("当前软件不支持这类识别规则，请检查软件更新。");
                 }
             }
-            return new RuleDocument(new DiscoveryRules(rev,names.ToArray(),prefixes.ToArray(),folders.ToArray()),raw);
+            return new RuleDocument(new DiscoveryRules(rev,names.ToArray(),prefixes.ToArray(),folders.ToArray()),null,raw);
         }
         internal static byte[] ReadSmall(string path)
         {

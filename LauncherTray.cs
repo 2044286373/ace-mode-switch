@@ -108,15 +108,33 @@ namespace LocalAceSwitch
         private static bool ExitItem(AutomationElement item, ExitTarget target)
         {
             var info = item.Current;
-            return info.ProcessId == target.Pid && info.IsEnabled && !info.IsOffscreen &&
-                info.ControlType == ControlType.MenuItem && IsExitName(info.Name,target.Shared);
+            if (info.ProcessId!=target.Pid || !info.IsEnabled || info.IsOffscreen ||
+                info.ControlType!=ControlType.MenuItem || !Accepts(target,info.Name)) return false;
+            object expand;
+            return !item.TryGetCurrentPattern(ExpandCollapsePattern.Pattern,out expand) ||
+                ((ExpandCollapsePattern)expand).Current.ExpandCollapseState==ExpandCollapseState.LeafNode;
+        }
+
+        internal static bool Accepts(ExitTarget target,string label)
+        {
+            if (target.Game || !target.Tray) return false;
+            var adapter=target.Adapter;
+            bool builtin=!target.OnlineOnly && (IsExitName(label,target.Shared) ||
+                (!target.Shared && label=="退出无畏契约登录器" && target.Name=="无畏契约" &&
+                    System.IO.Path.GetFileName(target.Path)=="无畏契约登录器.exe"));
+            if (adapter==null) return builtin;
+            if (!LauncherRules.Active.Contains(adapter) || target.Shared!=adapter.Shared ||
+                !String.Equals(adapter.Game,target.Name,StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(adapter.File,System.IO.Path.GetFileName(target.Path),StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(adapter.Protocol,target.Protocol.ToString(),StringComparison.OrdinalIgnoreCase)) return false;
+            return label==adapter.Label || builtin;
         }
 
         internal static bool IsExitName(string name,bool shared=false)
         {
             if (name=="退出" || name=="退出程序" || name=="退出客户端" || name=="Exit" || name=="Quit") return true;
             if (shared) return name=="退出WeGame" || name=="退出 WeGame" || name=="退出平台" || name=="Exit WeGame";
-            return name=="退出登录器" || name=="退出启动器" || name=="退出无畏契约登录器" ||
+            return name=="退出登录器" || name=="退出启动器" ||
                 name=="Exit Launcher" || name=="Quit Launcher";
         }
 
@@ -181,14 +199,16 @@ namespace LocalAceSwitch
                 IntPtr menu = menus[0];
                 var exits = ExitItems(menu,target);
                 if (exits.Count == 0) continue;
-                if (exits.Count != 1 || stop.IsCancellationRequested || !verify() ||
+                if (exits.Count!=1) return false;
+                string expected=exits[0].Current.Name;
+                if (!Accepts(target,expected) || stop.IsCancellationRequested || !verify() ||
                     stop.IsCancellationRequested || timer.ElapsedMilliseconds >= 5000 ||
                     !Windows(pid).Where(w => !before.Contains(w) && MenuWindow(w,pid)).SequenceEqual(new[]{menu})) return false;
                 var live = ExitItems(menu,target);
                 object action;
                 if (live.Count != 1 || !Automation.Compare(exits[0],live[0]) ||
                     !live[0].TryGetCurrentPattern(InvokePattern.Pattern,out action) ||
-                    !MenuWindow(menu,pid) || !ExitItem(live[0],target) ||
+                    !MenuWindow(menu,pid) || !ExitItem(live[0],target) || live[0].Current.Name!=expected ||
                     timer.ElapsedMilliseconds >= 5000 || stop.IsCancellationRequested) return false;
                 ((InvokePattern)action).Invoke();
                 return true;

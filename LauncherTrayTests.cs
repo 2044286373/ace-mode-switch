@@ -16,8 +16,56 @@ namespace LocalAceSwitch
         {
             return new ExitTarget { Name="无畏契约",Pid=43,Path=path,Started=100,Window=new IntPtr(42),Tray=true,Icon=3,Protocol=TrayProtocol.Electron };
         }
+        private static void CheckAdapters()
+        {
+            const string title="示例星球";
+            const string file="OrbitStarter.exe";
+            const string publisher="Example Games Ltd.";
+            const string product="Orbit Desktop";
+            const string label="退出示例星球启动器";
+            const string line="client|示例星球|OrbitStarter.exe|Orbit Desktop|Example Games Ltd.|qt|退出示例星球启动器";
+            var game=new GameInfo { Name=title, Root=@"F:\游戏\星球",
+                Evidence=@"F:\游戏\星球\Win64\AntiCheatExpert\ACE-Setup64.exe" };
+            var games=new List<GameInfo>{game};
+            var path=game.Root+@"\Launcher\"+file;
+            Check(ExitWindows.Candidates(games,new[]{path}).Count==0,"not built in");
+            foreach (var bad in new[]{line.Replace(file,@"..\Other.exe"),line.Replace(file,"cmd.exe"),
+                line.Replace(file,"WeGameLauncher.exe"),line.Replace(file,"ACE-Launcher.exe"),
+                line.Replace(file,"GuardStarter.exe"),line.Replace(file,"GameCenterLauncher.exe"),
+                line.Replace(file,"*.exe"),line.Replace("qt","postmessage"),line.Replace("qt","https://example.invalid"),
+                line.Replace(label,"退出登录"),line.Replace(label,"进入游戏"),line.Replace(label,"退出其他游戏启动器"),
+                line.Replace(publisher,"*"),line.Replace("client","platform"),line.Replace(title,"示例\u202E星球")})
+            {
+                try { LauncherRules.Parse(1,new[]{bad}); Check(false,"accepted unsafe data"); }
+                catch (System.IO.InvalidDataException) { }
+            }
+            try { LauncherRules.Parse(1,new[]{line,line.Replace(label,"退出")}); Check(false,"duplicate adapter"); }
+            catch (System.IO.InvalidDataException) { }
+            var rules=LauncherRules.Parse(1,new[]{line});
+            LauncherRules.Publish(rules);
+            var item=ExitWindows.Candidates(games,new[]{path,@"F:\其他\"+file}).Single();
+            Check(item.OnlineOnly && item.Tray && item.Path==path,"new launcher in own game only");
+            LauncherRules.Entry entry; bool extra;
+            Check(!ExitWindows.MatchDedicated(item,product,file,"Bad Publisher",TrayProtocol.Qt,out entry,out extra) &&
+                !ExitWindows.MatchDedicated(item,product,"wrong.exe",publisher,TrayProtocol.Qt,out entry,out extra) &&
+                !ExitWindows.MatchDedicated(item,"Wrong Product",file,publisher,TrayProtocol.Qt,out entry,out extra) &&
+                !ExitWindows.MatchDedicated(item,product,file,publisher,TrayProtocol.Native,out entry,out extra),"identity mismatch");
+            Check(ExitWindows.MatchDedicated(item,product,file,publisher,TrayProtocol.Qt,out entry,out extra) &&
+                extra && entry!=null,"exact match");
+            var picked=Owner(path);
+            picked.Name=title; picked.Adapter=entry; picked.Protocol=TrayProtocol.Qt; picked.OnlineOnly=true;
+            Check(LauncherTray.Accepts(picked,label) && !LauncherTray.Accepts(picked,"退出") &&
+                !LauncherTray.Accepts(picked,"退出登录") && !LauncherTray.Accepts(picked,"退出无畏契约登录器"),
+                "only the specific approved menu");
+            LauncherRules.Publish(LauncherRules.Parse(2,new[]{"builtin"}));
+            Check(!ExitWindows.SameWindow(picked,picked) && !LauncherTray.Accepts(picked,label) &&
+                ExitWindows.Candidates(games,new[]{path}).Count==0,"revocation while user was reviewing the list");
+            LauncherRules.Publish(LauncherRules.BuiltIn);
+            Console.WriteLine("PASS supplemental launcher identity, consent binding, menu constraints and withdrawal");
+        }
         internal static int Main()
         {
+            CheckAdapters();
             var delta = new GameInfo { Name="三角洲行动", Root=@"E:\朋友的游戏\三角洲行动",
                 Evidence=@"E:\朋友的游戏\三角洲行动\DeltaForce\Binaries\Win64\AntiCheatExpert\ACE-Setup64.exe" };
             string df = delta.Root + @"\Launcher\df_launcher.exe";

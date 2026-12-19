@@ -14,6 +14,8 @@ namespace LocalAceSwitch
     {
         private const string Header = "ACE-MODE-DISCOVERY-V1\n";
         private const string Rows = "name|Example Service\nprefix|Example-\nfolder|Vendor\\Product\\Guard Tools\n";
+        private const string LauncherHeader = "ACE-MODE-LAUNCHERS-V1\n";
+        private const string Client = "client|示例游戏|ExampleLauncher.exe|Example Launcher|Example Publisher|electron|退出启动器\n";
 
         private static void Check(bool ok,string message)
         {
@@ -210,6 +212,105 @@ namespace LocalAceSwitch
             Console.WriteLine("PASS cancellation, replay, rollback, restart, retention, corrupted copies and recovery");
         }
 
+        private static void LauncherChannel(RSACryptoServiceProvider rsa,string key,string folder)
+        {
+            string body=LauncherHeader+"1\n"+Client;
+            var first=Sign(rsa,body);
+            var second=Sign(rsa,LauncherHeader+"2\nbuiltin\n");
+            var changed=Sign(rsa,LauncherHeader+"2\n"+Client);
+            var third=Sign(rsa,LauncherHeader+"3\n"+Client.Replace("electron","qt"));
+            var original=RuleDocument.VerifyLaunchers(first,key);
+            Check(original.Rules==null && original.Revision==1 && original.Launchers.Count==1 &&
+                original.Launchers.Candidate("示例游戏","ExampleLauncher.exe"),"UTF-8 launcher data lost");
+            Check(RuleDocument.VerifyLaunchers(second,key).Launchers.Count==0,"Cannot withdraw a launcher rule");
+            var discovery=Sign(rsa,Header+"4\n"+Rows);
+            Reject<InvalidDataException>(()=>RuleDocument.Verify(first,key),"launcher list as discovery");
+            Action<byte[]> bad=bytes=>Reject<InvalidDataException>(()=>RuleDocument.VerifyLaunchers(bytes,key),"invalid launcher document");
+            bad(discovery);
+            bad(new byte[0]);
+            bad(first.Skip(1).ToArray());
+            bad(first.Take(first.Length-1).ToArray());
+            bad(first.Concat(new byte[]{10}).ToArray());
+            bad(Sign(rsa,"\uFEFF"+body));
+            bad(Sign(rsa,body.Replace("\n","\r\n")));
+            bad(Sign(rsa,body.Replace("1\n","01\n")));
+            bad(Sign(rsa,body.Replace("退出启动器","退出登录")));
+            bad(Sign(rsa,body.Replace("ExampleLauncher.exe",@"..\ExampleLauncher.exe")));
+            bad(Sign(rsa,body+"builtin\n"));
+            bad(Sign(rsa,body+Client));
+            bad(Sign(rsa,body+"command|example.exe\n"));
+            bad(Sign(rsa,LauncherHeader+"1\n"));
+            using (var stranger=Signer(2048)) bad(Sign(stranger,body));
+            var mutated=(byte[])first.Clone();
+            mutated[LauncherHeader.Length]=(byte)'2';
+            bad(mutated);
+            Reject<InvalidDataException>(()=>RuleDocument.LauncherText(new byte[]{0xc0,0x80}),"malformed UTF-8");
+            Reject<InvalidDataException>(()=>RuleDocument.LauncherText(new byte[RuleDocument.Limit+1]),"oversized source");
+
+            var token=CancellationToken.None;
+            var hints=new RuleCache(folder,key);
+            var adapters=new RuleCache(folder,key,true);
+            Check(hints.Highest==3 && adapters.Highest==0,"Channels share a floor");
+            Reject<InvalidDataException>(()=>adapters.CopyPrior(hints),"migration across channels");
+            Reject<InvalidDataException>(()=>hints.Save(first,token),"launcher cache injection in discovery");
+            Reject<InvalidDataException>(()=>adapters.Save(discovery,token),"discovery cache injection in launchers");
+            var path1=Path.Combine(folder,"ace-launchers-0000000001.txt");
+            var path2=Path.Combine(folder,"ace-launchers-0000000002.txt");
+            adapters.Save(first,token);
+            Check(new RuleCache(folder,key,true).Current.Digest==original.Digest,"Restart lost adaptation");
+            using (var stop=new CancellationTokenSource())
+            {
+                stop.Cancel();
+                Reject<OperationCanceledException>(()=>adapters.Save(second,stop.Token),"cancelled launcher update");
+                Check(!File.Exists(path2),"Cancelled launcher created a file");
+            }
+            adapters.Save(second,token);
+            Check(adapters.Current.Launchers.Count==0,"Replacement retained withdrawn rules");
+            Reject<InvalidDataException>(()=>adapters.Save(changed,token),"signed launcher revision conflict");
+            File.WriteAllBytes(path2,changed);
+            adapters=new RuleCache(folder,key,true);
+            Check(adapters.Highest==2 && adapters.Current==null,"Conflicting signed copy selected on restart");
+            File.WriteAllBytes(path2,new byte[]{1,2});
+            adapters=new RuleCache(folder,key,true);
+            Check(File.Exists(path1) && adapters.Highest==2 && adapters.Current==null,
+                "Corruption restored revoked capabilities");
+            Reject<InvalidDataException>(()=>adapters.Save(changed,token),"conflicting repair");
+            Reject<InvalidDataException>(()=>adapters.Save(first,token),"older launcher revision");
+            var moved=Path.Combine(folder,"launcher-move");
+            Directory.CreateDirectory(moved);
+            try
+            {
+                var copy=new RuleCache(moved,key,true);
+                copy.CopyPrior(adapters);
+                copy=new RuleCache(moved,key,true);
+                Check(copy.Highest==2 && copy.Current==null,"Damaged cache migration lost floor");
+                Reject<InvalidDataException>(()=>copy.Save(changed,token),"conflicting migrated repair");
+                Check(copy.Save(second,token).Launchers.Count==0,"Signed same-version repair failed");
+                var restored=new RuleCache(moved,key,true);
+                Check(restored.Current.Revision==2 && restored.Current.Launchers.Count==0,"Migrated cache restart");
+            }
+            finally
+            {
+                ValidateFolder(moved);
+                foreach (string file in Directory.GetFiles(moved))
+                {
+                    Check(Path.GetDirectoryName(Path.GetFullPath(file))==moved &&
+                        (File.GetAttributes(file)&FileAttributes.ReparsePoint)==0,"Unsafe migration test path");
+                    File.Delete(file);
+                }
+                Directory.Delete(moved,false);
+            }
+            adapters.Save(second,token);
+            adapters.Save(third,token);
+            Check(adapters.Current.Revision==3 && !File.Exists(path1) && File.Exists(path2),"Launcher retention");
+            File.Delete(Path.Combine(folder,"ace-launchers-0000000003.txt"));
+            adapters=new RuleCache(folder,key,true);
+            Check(adapters.Highest==3 && adapters.Current==null,"Missing launcher file silently downgraded");
+            Check(adapters.Save(third,token).Revision==3,"Cannot restore a missing file");
+            Check(new RuleCache(folder,key).Current.Digest==hints.Current.Digest,"Discovery file changed");
+            Console.WriteLine("PASS launcher UTF-8, signature separation, withdrawal, migration, conflict, corruption and repair");
+        }
+
         private static void ValidateFolder(string folder)
         {
             Check(Path.GetFullPath(folder)==folder && new DriveInfo(Path.GetPathRoot(folder)).DriveType==DriveType.Fixed,
@@ -234,6 +335,7 @@ namespace LocalAceSwitch
                     string key=rsa.ToXmlString(false);
                     Format(rsa,key,folder);
                     Cache(rsa,key,folder);
+                    LauncherChannel(rsa,key,folder);
                 }
             }
             finally

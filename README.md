@@ -2,7 +2,7 @@
 
 Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日常使用和游戏前切换启动设置。点选模式可以先看变更清单，确认后才会应用。
 
-**[下载 4.16 离线安装程序（EXE）](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/ACE-Mode-Switch-4.16.0-x64.exe)** · [更新站和校验值](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/) · [构建和测试](#构建和测试)
+**[下载 4.17 离线安装程序（EXE）](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/ACE-Mode-Switch-4.17.0-x64.exe)** · [更新站和校验值](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/) · [构建和测试](#构建和测试)
 
 ## 开始使用
 
@@ -29,7 +29,20 @@ Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日�
 
 国服《无畏契约》登录器曾成功实机退出。其他游戏（含《三角洲行动》）和 WeGame 的兼容性取决于客户端版本。4.16 使用模拟程序测试了 Electron、Qt 和 Windows 标准菜单的退出流程。找不到图标、菜单不受支持或存在多个退出项时，请从托盘手动退出。
 
-工具不强关进程，不会停止服务或卸载驱动。Steam 等其他共享平台不接收请求。在线识别规则不能授权工具关闭程序。
+工具不强关进程，不会停止服务或卸载驱动。Steam 等其他共享平台不接收请求。更新规则本身不会关闭任何程序。
+
+### 启动器适配和组件识别规则
+
+4.17 起，符合现有托盘类型和退出方式的新启动器可独立适配。首次使用请先升级软件。开启自动检查后，软件每次打开检查一次。规则验证通过后，下次使用 **协助退出** 即可生效，无需重装或常驻后台。
+
+| 检查更新中的选项 | 离线导入文件 | 用途 |
+| --- | --- | --- |
+| 启动器适配 | [launchers.txt](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/launchers.txt) | 按游戏、文件名、产品、签名发布者和托盘类型补充识别，匹配明确的退出菜单文字 |
+| 组件识别规则 | [rules.txt](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/rules.txt) | 补充疑似组件提示 |
+
+点对应卡片的 **更新规则** 可立即检查。若网络受限，原样转发上表对应的签名文件，收件人点 **导入文件** 即可。请勿编辑或另存文件。两套规则签名、版本和缓存独立，不能混用。断网沿用已验证的本地版本。最新启动器缓存损坏时停用在线补充，避免重新使用已撤销的旧规则。
+
+仅通过新规则识别的启动器标注 **在线适配**，需手动勾选。退出前会再次核验身份、规则和菜单。规则不包含脚本、命令、路径、键鼠操作或任意菜单指令。新托盘协议、新交互方式和支持范围以外的平台仍需升级程序。具体限制见 [LauncherRules.cs](LauncherRules.cs)。
 
 ### 安装遇到问题
 
@@ -42,19 +55,19 @@ Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日�
 - **故障诊断** 显示需要核对的项目。文件缺失且已经停止的项目会用灰色提示。
 - **备份中心** 可查看和校验本机备份。恢复前先核对预览，避免使用其他电脑的备份。
 - **退出工具** 或点 × 可关闭主程序。最小化时窗口仍在任务栏。登录助手完成核对或已选自启任务后退出。
-- **检查更新** 分别检查软件和识别规则。网页提供 EXE，已安装客户端沿用签名清单和 MSI 更新通道。
+- **检查更新** 分别检查软件、组件识别规则和启动器适配。网页提供 EXE，已安装客户端沿用签名清单和 MSI 更新通道。
 
 如果要撤销已有设置，卸载前先检查「设置」中的恢复选项。直接卸载不会自动撤销已应用的启动配置。
 
 ## 下载校验
 
-4.16 的公开安装包还没有 Windows 发布者签名。请从上面的更新站获取文件，并在下载目录运行以下命令。
+4.17 的公开安装包还没有 Windows 发布者签名。请从上面的更新站获取文件，并在下载目录运行以下命令。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.16.0-x64.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.17.0-x64.exe
 ```
 
-该版本 EXE 的 SHA-256 为 `7B468D5D9A762D16614DA4E575E34112AFDDCC320910802B416190024862E738`。自行编译会生成新的包标识，文件哈希会不同。
+该版本 EXE 的 SHA-256 为 `8A4CC2705E7BB5CCCA194B601050697D02B8D93775D5CBCF1E09A3E6D19534A2`。自行编译会生成新的包标识，文件哈希会不同。
 
 ## 构建和测试
 
@@ -84,7 +97,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.16.0-x64.exe
 | [Engine.cs](Engine.cs) 和 [Plan.cs](Plan.cs) | 配置检查、变更预览和应用 |
 | [ModeLogin.cs](ModeLogin.cs) | 登录核对和游戏自启 |
 | [BackupCenter.cs](BackupCenter.cs) 和 [BackupCatalog.cs](BackupCatalog.cs) | 备份界面和校验 |
-| [UpdateClient.cs](UpdateClient.cs) 和 [RuleClient.cs](RuleClient.cs) | 软件与识别规则更新 |
+| [UpdateClient.cs](UpdateClient.cs) 和 [RuleClient.cs](RuleClient.cs) | 软件与两类独立规则更新 |
 | [share](share/) | 路径选择、安装向导、EXE 外层程序和打包检查 |
 
 仓库包含客户端验证更新所需的公钥。发布私钥、个人配置、运维记录和更新站工作目录不随源码分发。独立发行衍生版本时请使用自己的产品标识、更新地址和验证公钥，以免干扰原版安装或更新。

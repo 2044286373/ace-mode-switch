@@ -12,8 +12,11 @@ namespace LocalAceSwitch
     // Versioned filenames retain the revision floor even if a file is truncated.
     internal sealed class RuleCache
     {
-        private const string Stem = "ace-rules-";
-        private static readonly Regex FileName = new Regex(@"\Aace-rules-([0-9]{10})\.txt\z",RegexOptions.CultureInvariant);
+        private readonly bool launchers;
+        private readonly string stem, floorFile;
+        private readonly Regex fileName;
+        private int floorRevision;
+        private string floorDigest;
         private readonly string folder, key;
         internal int Highest { get; private set; }
         internal RuleDocument Current { get; private set; }
@@ -36,61 +39,122 @@ namespace LocalAceSwitch
         }
         private string PathFor(int revision)
         {
-            return Path.Combine(folder,Stem+revision.ToString("D10",CultureInfo.InvariantCulture)+".txt");
+            return Path.Combine(folder,stem+revision.ToString("D10",CultureInfo.InvariantCulture)+".txt");
         }
-        internal RuleCache(string directory,string publicKey)
+        internal RuleCache(string directory,string publicKey,bool launcherChannel=false)
         {
             folder=directory; key=publicKey;
+            launchers=launcherChannel;
+            string name=launchers ? "ace-launchers" : "ace-rules";
+            floorFile=Path.Combine(folder,name+".floor");
+            stem=name+"-";
+            fileName=new Regex(@"\A"+Regex.Escape(stem)+@"([0-9]{10})\.txt\z",RegexOptions.CultureInvariant);
             Reload();
+        }
+        private RuleDocument Verify(byte[] bytes)
+        {
+            return launchers ? RuleDocument.VerifyLaunchers(bytes,key) : RuleDocument.Verify(bytes,key);
+        }
+
+        // Launchers affect eligibility for user-approved exit requests. A damaged
+        // latest revision must never re-enable a rule withdrawn in a newer release.
+        // Keep the digest outside the payload so repairs cannot change a revision.
+        private void RememberLauncher(int revision,string digest)
+        {
+            if (!launchers || revision<1 || revision<=floorRevision) return;
+            CheckFolder(folder);
+            string temp=Path.Combine(folder,".rules-"+Guid.NewGuid().ToString("N")+".tmp");
+            bool created=false;
+            try
+            {
+                using (var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                {
+                    created=true;
+                    byte[] version=BitConverter.GetBytes(revision);
+                    stream.Write(version,0,version.Length);
+                    // No trusted digest after an incomplete migration: only a newer revision can recover.
+                    byte[] hash=System.Text.Encoding.ASCII.GetBytes(digest ?? new string('0',64));
+                    stream.Write(hash,0,hash.Length);
+                    stream.Flush(true);
+                }
+                CheckFolder(folder);
+                if (File.Exists(floorFile))
+                {
+                    if ((File.GetAttributes(floorFile)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)
+                        throw new IOException("启动器规则版本记录异常。");
+                    File.Replace(temp,floorFile,null);
+                }
+                else File.Move(temp,floorFile);
+                created=false;
+                Reload();
+                if (floorRevision!=revision || (digest!=null && floorDigest!=digest))
+                    throw new IOException("启动器规则版本记录回读失败。");
+            }
+            finally { if (created) try { File.Delete(temp); } catch (IOException) { } }
         }
         private void Reload()
         {
             CheckFolder(folder);
             good.Clear();
-            Highest=0;
+            Highest=floorRevision=0;
+            floorDigest=null;
+            Current=null;
             try
             {
-                byte[] floor=RuleDocument.ReadSmall(Path.Combine(folder,"ace-rules.floor"));
-                if (floor.Length!=4 || BitConverter.ToInt32(floor,0)<1)
+                byte[] floor=RuleDocument.ReadSmall(floorFile);
+                if (floor.Length!=(launchers?68:4) || BitConverter.ToInt32(floor,0)<1)
                     throw new InvalidDataException("规则迁移记录有误。");
-                Highest=BitConverter.ToInt32(floor,0);
+                Highest=floorRevision=BitConverter.ToInt32(floor,0);
+                if (launchers)
+                {
+                    floorDigest=System.Text.Encoding.ASCII.GetString(floor,4,64);
+                    if (!Regex.IsMatch(floorDigest,@"\A[A-F0-9]{64}\z"))
+                        throw new InvalidDataException("启动器规则版本记录有误。");
+                }
             }
             catch (FileNotFoundException) { }
-            Current=null;
             int scanned=0;
-            foreach (var file in Directory.EnumerateFiles(folder,Stem+"*.txt",SearchOption.TopDirectoryOnly))
+            foreach (var file in Directory.EnumerateFiles(folder,stem+"*.txt",SearchOption.TopDirectoryOnly))
             {
                 if (++scanned>64) throw new IOException("规则缓存文件过多，请检查数据目录。");
-                var match=FileName.Match(Path.GetFileName(file));
+                var match=fileName.Match(Path.GetFileName(file));
                 int n;
                 if (!match.Success || !Int32.TryParse(match.Groups[1].Value,NumberStyles.None,
                     CultureInfo.InvariantCulture,out n) || n<1) continue;
                 Highest=Math.Max(n,Highest);
                 try
                 {
-                    var doc=RuleDocument.Verify(RuleDocument.ReadSmall(file),key);
-                    if (doc.Revision!=n) continue;
+                    var doc=Verify(RuleDocument.ReadSmall(file));
+                    if (doc.Revision!=n || (launchers && n==floorRevision && doc.Digest!=floorDigest)) continue;
                     good.Add(n);
                     if (Current==null || n>Current.Revision) Current=doc;
                 }
                 catch (Exception) { /* Never interpret an unauthenticated cache file. */ }
             }
+            if (launchers && Current!=null && Current.Revision!=Highest) Current=null;
         }
         // A new account folder inherits both usable copies, never the damaged
         // bytes. Preserve the revision floor when the newest copy was corrupt.
         internal void CopyPrior(RuleCache old)
         {
+            if (launchers!=old.launchers) throw new InvalidDataException("不能混用两种规则目录记录。");
             if (Highest!=0) return;
+            if (launchers)
+            {
+                if (old.Current!=null) Save(old.Current.Bytes,CancellationToken.None);
+                else RememberLauncher(old.Highest,old.Highest==old.floorRevision ? old.floorDigest : null);
+                return;
+            }
             foreach (int n in old.good.OrderByDescending(x=>x).Take(2).Reverse())
             {
                 byte[] bytes=RuleDocument.ReadSmall(old.PathFor(n));
-                if (RuleDocument.Verify(bytes,key).Revision!=n) throw new InvalidDataException();
+                if (Verify(bytes).Revision!=n) throw new InvalidDataException();
                 Save(bytes,CancellationToken.None);
             }
             if (old.Highest>Highest)
             {
                 CheckFolder(folder);
-                using (var stream=new FileStream(Path.Combine(folder,"ace-rules.floor"),FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                using (var stream=new FileStream(floorFile,FileMode.CreateNew,FileAccess.Write,FileShare.None))
                 {
                     byte[] floor=BitConverter.GetBytes(old.Highest);
                     stream.Write(floor,0,floor.Length);
@@ -102,12 +166,16 @@ namespace LocalAceSwitch
         internal RuleDocument Save(byte[] bytes,CancellationToken cancel)
         {
             cancel.ThrowIfCancellationRequested();
-            var doc=RuleDocument.Verify(bytes,key);
+            var doc=Verify(bytes);
             Reload();
             if (doc.Revision<Highest) throw new InvalidDataException("规则版本倒退，已保留本机版本。");
+            if (launchers && doc.Revision==Highest && Current==null &&
+                (doc.Revision!=floorRevision || doc.Digest!=floorDigest))
+                throw new InvalidDataException("启动器规则与原记录不符，请使用原签名文件或更新版本。");
             if (Current!=null && doc.Revision==Current.Revision)
             {
                 if (doc.Digest!=Current.Digest) throw new InvalidDataException("同一规则版本内容不一致，已保留原文件。");
+                RememberLauncher(doc.Revision,doc.Digest);
                 return Current;
             }
             string target=PathFor(doc.Revision);
@@ -121,7 +189,7 @@ namespace LocalAceSwitch
                     stream.Write(doc.Bytes,0,doc.Bytes.Length);
                     stream.Flush(true);
                 }
-                if (RuleDocument.Verify(RuleDocument.ReadSmall(temp),key).Digest!=doc.Digest)
+                if (Verify(RuleDocument.ReadSmall(temp)).Digest!=doc.Digest)
                     throw new IOException("新规则写入校验失败，已保留原文件。");
                 CheckFolder(folder);
                 cancel.ThrowIfCancellationRequested();
@@ -136,6 +204,8 @@ namespace LocalAceSwitch
                 created=false;
                 Reload();
                 if (Current==null || Current.Digest!=doc.Digest) throw new IOException("规则回读失败。");
+                RememberLauncher(doc.Revision,doc.Digest);
+                if (Current==null || Current.Digest!=doc.Digest) throw new IOException("启动器规则回读失败。");
                 // Confined to older signed copies with matching canonical names.
                 foreach (int n in good.OrderByDescending(x=>x).Skip(2))
                 {
@@ -143,7 +213,7 @@ namespace LocalAceSwitch
                     {
                         string old=PathFor(n);
                         CheckFolder(folder);
-                        if (RuleDocument.Verify(RuleDocument.ReadSmall(old),key).Revision==n) File.Delete(old);
+                        if (Verify(RuleDocument.ReadSmall(old)).Revision==n) File.Delete(old);
                     }
                     catch (Exception) { /* Retention never invalidates a newly verified file. */ }
                 }

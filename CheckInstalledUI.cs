@@ -469,7 +469,7 @@ internal static class CheckInstalledUI
         PreviewWindow(panel,prefix + (dark ? "-night-updates" : "-light-updates"),delegate(Window sheet)
         {
             Require(ShowsText(sheet,"当前版本"), "Update panel does not show current version");
-            Require(ShowsText(sheet,"组件识别规则") && ShowsText(sheet,"导入文件") &&
+            Require(ShowsText(sheet,"组件识别规则") && ShowsText(sheet,"启动器适配") && ShowsText(sheet,"导入文件") &&
                 ShowsText(sheet,"更新规则"), "Missing signed rule controls");
             Require(sheet.Title.Contains("检查更新") || ShowsText(sheet,"检查更新"), "Missing update heading or action");
             var surface = sheet.Background as SolidColorBrush;
