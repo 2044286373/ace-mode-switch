@@ -73,9 +73,10 @@ namespace LocalAceSwitch
             if (state.Duplicates.Warning)
                 d.Add(state.Duplicates.Summary,"请核对下方安装记录和路径，再通过官方客户端确认安装版本。");
             if (state.Daily.CoverageWarning)
-                d.Add("部分组件登记无法核实","请查看下方的组件明细，退出游戏及启动器后重新诊断。");
+                d.Add("部分组件登记无法核实","请查看下方的组件明细，核对文件和安装位置后重新诊断。");
             if (state.Components == null || state.Components.Unknown)
-                d.Add("部分组件状态未知","请退出游戏及启动器后刷新，确认当前账户有权读取状态。");
+                d.Add("部分组件状态未知",state.Components != null && state.Components.ServiceAccessDenied ?
+                    Engine.DeniedStatus : "请查看组件明细并刷新。状态未知不代表游戏正在运行。");
             if (state.LegacyDaily)
                 d.Add("仍在使用旧版日常配置",state.Hint);
             else if (!state.Saved.HasValue && issues.Count == 0)
@@ -86,13 +87,14 @@ namespace LocalAceSwitch
                      state.Components != null && !state.Components.Unknown)
             {
                 if (state.Saved == Mode.Daily && (state.Components.Busy || state.Driver != "已停止" || state.Tray != "未运行"))
-                    d.Add("日常模式仍有活动项或状态不明","请先正常退出游戏和启动器，再刷新状态。必要时保存工作后重启。");
+                    d.Add("日常模式仍有活动项或状态不明",state.Components.GameActive ?
+                        "请在游戏和启动器正常退出后刷新。" : "无需手动退出 ACE 托盘。保存工作，重启后再核对。");
                 if (state.Saved == Mode.Ace && state.Driver != "运行中")
                     d.Add("ACE 预启动驱动未正常运行","请先确认是否已经重启，再通过游戏官方客户端检查安装。");
                 if (state.Saved == Mode.Ace && state.Tray != "运行中" && state.Audit == null)
                     d.Add("ACE 托盘未运行","请在下次登录后复查托盘状态。");
             }
-            if (issues.Any(s => s != Engine.Occupied && !s.Contains("权限不足") &&
+            if (issues.Any(s => s != Engine.Occupied && s != Engine.DeniedStatus && s != Engine.UnknownUse && !s.Contains("权限不足") &&
                 !s.Contains("缺少登录检查助手") && !s.StartsWith("未找到 ",StringComparison.Ordinal)))
                 d.Add("模式配置检查未通过","请按下方的具体原因核对配置，再刷新状态。");
             if (d.Problems.Count == 0 && !state.Waiting && state.Attention)

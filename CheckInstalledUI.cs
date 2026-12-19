@@ -158,6 +158,12 @@ internal static class CheckInstalledUI
         var preview = (StackPanel)window.FindName("Preview");
         CheckDetails(window,false);
         Require(count.IsVisible && !String.IsNullOrWhiteSpace(count.Text),"No preview count in compact view");
+        if ((bool)Field(ui,"CanAssist"))
+        {
+            Require(issues == 1 && edits > 0 && apply.IsEnabled && (string)apply.Content == "协助退出…" &&
+                count.Text == "等待退出","Occupied mode must offer assistance only");
+            return;
+        }
         Require(apply.IsEnabled == (issues == 0 && edits > 0), "Apply must match inspected plan");
         if (issues > 0) Require(count.Text == "暂不可用", "Issue flag missing");
         else if (edits == 0) Require(count.Text == "无需更改", "No-op flag missing");
@@ -167,6 +173,82 @@ internal static class CheckInstalledUI
             string expected = !daily ? "应用 ACE 模式" : (bool)Field(snapshot,"LegacyDaily") ? "重新应用日常模式" : "应用日常模式";
             Require((string)apply.Content == expected, "Unexpected apply action");
         }
+    }
+    // Only the isolated selection sheet is clicked. No process, apply or restart handlers run.
+    private static void ExitChoices(object ui, Window window, string prefix)
+    {
+        Type type = ui.GetType();
+        Assembly asm = type.Assembly;
+        var state = Field(ui,"state");
+        var plan = Field(state,"Daily");
+        var issues = (IList)Field(plan,"Issues");
+        var previous = Field(state,"Components");
+        var report = Activator.CreateInstance(previous.GetType(),true);
+        var occupied = asm.GetType("LocalAceSwitch.Engine",true).GetField("Occupied",
+            BindingFlags.Static|BindingFlags.NonPublic).GetRawConstantValue();
+        Put(report,"GameActive",true);
+        Put(report,"GameProcesses",2);
+        Put(report,"Busy",true);
+        Put(report,"Summary","检测到游戏相关活动");
+        Put(state,"Components",report);
+        var render = new Action(delegate {
+            type.GetMethod("Display",Private).Invoke(ui,new[]{state});
+            type.GetMethod("SetBusy",Private).Invoke(ui,new object[]{false});
+            Pump();
+        });
+        issues.Add(occupied);
+        render();
+        VerifyPreview(ui,window,true);
+        Require((bool)Field(ui,"CanAssist") && !(bool)Field(ui,"CanApply"),"Assist cannot commit");
+        Capture(window,prefix+"-occupied",1);
+        var target = asm.GetType("LocalAceSwitch.ExitTarget",true);
+        var listType = typeof(System.Collections.Generic.List<>).MakeGenericType(target);
+        var options = (IList)Activator.CreateInstance(listType);
+        var selected = (IList)Activator.CreateInstance(listType);
+        foreach(bool game in new[]{true,false})
+        {
+            var item=Activator.CreateInstance(target,true);
+            Put(item,"Name","示例游戏");
+            Put(item,"Game",game);
+            Put(item,"Path",game ? @"D:\Example\Game.exe" : @"D:\Example\Launcher.exe");
+            Put(item,"Pid",game ? 100 : 101);
+            options.Add(item);
+        }
+        foreach(bool confirm in new[]{false,true})
+        {
+            var dialog=(Window)type.GetMethod("ExitReview",Private).Invoke(ui,new object[]{options,selected});
+            dialog.WindowStartupLocation=WindowStartupLocation.Manual;
+            dialog.Top=dialog.Left=-22000;
+            dialog.Opacity=0;
+            dialog.ContentRendered+=delegate {
+                var dock=(DockPanel)dialog.Content;
+                var bar=(StackPanel)dock.Children[1];
+                var body=(StackPanel)((ScrollViewer)dock.Children[2]).Content;
+                var boxes=body.Children.OfType<CheckBox>().ToArray();
+                var ok=(Button)bar.Children[1];
+                Require(boxes.Length==2 && boxes.All(b => b.IsChecked==false) &&
+                    (string)ok.Content=="仅等待退出","Game must be opt-in");
+                boxes[1].IsChecked=true;
+                Require((string)ok.Content=="请求关闭 1 个窗口","Selected count");
+                if (!confirm) Capture(dialog,prefix+"-exit-assist",1);
+                if (confirm) ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                else dialog.DialogResult=false;
+            };
+            Require(dialog.ShowDialog()==confirm && (confirm ? selected.Count==1 && selected[0]==options[1] : selected.Count==0),
+                "Approval should include only the chosen launcher");
+        }
+        issues.Add("其他核验问题");
+        render();
+        Require(!(bool)Field(ui,"CanAssist") && !((Button)window.FindName("Apply")).IsEnabled,"Mixed blockers");
+        issues.Clear();
+        Put(report,"GameActive",false);
+        Put(report,"GameProcesses",0);
+        Put(report,"CanPause",true);
+        render();
+        Require((bool)Field(ui,"CanApply") && !(bool)Field(ui,"CanAssist"),"Tray-only must not require exit");
+        Put(state,"Components",previous);
+        render();
+        Console.WriteLine("PASS occupied preview, cancel, launcher-only consent, mixed blockers and tray-only confirmation");
     }
     // Modify only the in-memory snapshot after the last refresh. No apply or restart handlers are invoked.
     private static void PreviewLegacy(object ui, Window window, string prefix)
@@ -208,10 +290,11 @@ internal static class CheckInstalledUI
         Capture(window,prefix + "-legacy",1);
         VerifyLastRow(preview);
         ToggleDetails(window,false);
+        ExitChoices(ui,window,prefix);
         var review = (Window)type.GetMethod("ApplyWindow",Private).Invoke(ui,new[]{Field(ui,"selected"),plan});
         PreviewWindow(review,prefix + "-daily-confirm",delegate(Window dialog)
         {
-            Require(ShowsText(dialog,"退出使用 ACE 的游戏和启动器") && ShowsText(dialog,"重启") &&
+            Require(ShowsText(dialog,"无需手动退出 ACE 托盘") && ShowsText(dialog,"重启") &&
                 ShowsText(dialog,"无法确认的组件保持不变") && ShowsText(dialog,"模拟组件 11"), "Incomplete confirmation");
             var body = (ScrollViewer)((DockPanel)dialog.Content).Children[2];
             VerifyLastRow((StackPanel)body.Content);

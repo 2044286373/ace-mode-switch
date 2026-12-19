@@ -148,7 +148,7 @@ namespace LocalAceSwitch
                     SetMessage("正在保存配置，完成后即可关闭窗口。", false);
                 }
             };
-            Window.Closed += delegate { closed = true; DisposeTray(); };
+            Window.Closed += delegate { closed = true; if (exitWait != null) exitWait.Cancel(); DisposeTray(); };
         }
 
         private T Get<T>(string name) where T : class { return (T)Window.FindName(name); }
@@ -217,7 +217,7 @@ namespace LocalAceSwitch
             Get<Button>("Updates").IsEnabled = !busy;
             restore.ToolTip = "临时收至托盘、更改数据位置、查看备份或卸载";
             refresh.IsEnabled = !busy;
-            apply.IsEnabled = ready && CanApply;
+            apply.IsEnabled = ready && (CanApply || CanAssist);
             restart.IsEnabled = ready && CanRestart;
             bool restartOnly = CanRestart && !CanApply;
             restart.Visibility = CanRestart ? Visibility.Visible : Visibility.Collapsed;
@@ -292,7 +292,8 @@ namespace LocalAceSwitch
             bool occupied = Diagnostics.OnlyOccupied(state.Daily);
             Get<Border>("DailyIssue").Visibility = state.Daily.Issues.Count > 0 && !occupied ? Visibility.Visible : Visibility.Collapsed;
             Get<Border>("DailyBusy").Visibility = occupied ? Visibility.Visible : Visibility.Collapsed;
-            Get<Border>("ChinaIssue").Visibility = state.Ace.Issues.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            Get<Border>("ChinaIssue").Visibility = state.Ace.Issues.Count > 0 && !Diagnostics.OnlyOccupied(state.Ace) ? Visibility.Visible : Visibility.Collapsed;
+            Get<Border>("ChinaBusy").Visibility = Diagnostics.OnlyOccupied(state.Ace) ? Visibility.Visible : Visibility.Collapsed;
             bool attention = diagnostic.Warning;
             Brush modeColor = attention ? Alert : CurrentTone == TrayTone.Ace ? ColorOf("#2475CC") : Accent;
             Get<Ellipse>("Signal").Fill = modeColor;
@@ -367,6 +368,17 @@ namespace LocalAceSwitch
                     SetMessage(state.Hint ?? "请选择要使用的模式。", true);
                 }
             }
+            else if (CanAssist)
+            {
+                count.Text = "等待退出";
+                count.Foreground = Muted;
+                apply.Content = "协助退出…";
+                hint.Text = "退出后自动复查";
+                Detail(ExitAssist.Remaining(state.Components,selected.Value),Ink);
+                Detail("ACE 托盘可以保留。不会强制停止程序、驱动或服务。",Muted);
+                SetMessage(state.Components.GameActive ? "可选择要正常关闭的游戏和启动器，退出后再确认切换。" :
+                    "组件尚未释放。可点「协助退出」等待并自动复查。",false);
+            }
             else if (plan.Issues.Count != 0)
             {
                 count.Text = "暂不可用";
@@ -401,7 +413,7 @@ namespace LocalAceSwitch
                 Row(preview, "自动核对一次", plan.Restart ? "重启登录后" : "下次登录", Muted,null,compact);
                 apply.Content = state.LegacyDaily && selected == Mode.Daily ? "重新应用日常模式" :
                     (selected == Mode.Ace ? "应用 " : "应用") + Engine.Name(selected.Value);
-                SetMessage("切换前请先退出游戏和启动器。" + (state.HasBackup ? "原备份会保留。" : "应用前会自动备份。"), false);
+                SetMessage("无需手动退出 ACE 托盘。" + (state.HasBackup ? "原备份会保留。" : "应用前会自动备份。"), false);
             }
             if (!String.IsNullOrEmpty(notice)) SetMessage(notice, false);
         }
@@ -448,6 +460,7 @@ namespace LocalAceSwitch
             Get<Border>("DailyBadge").Visibility = Get<Border>("ChinaBadge").Visibility = Visibility.Collapsed;
             Get<Border>("DailyIssue").Visibility = Get<Border>("ChinaIssue").Visibility = Visibility.Collapsed;
             Get<Border>("DailyBusy").Visibility = Visibility.Collapsed;
+            Get<Border>("ChinaBusy").Visibility = Visibility.Collapsed;
             Get<Ellipse>("Signal").Fill = Alert;
             apply.Content = "应用所选模式";
             Detail(readError, Alert);
@@ -472,13 +485,21 @@ namespace LocalAceSwitch
             foreach (Edit edit in plan.Edits) ChangeRow(rows,edit,plan.Edits.Count > 4);
             Note(rows, state.HasBackup ? "已保留原设置备份。" : "应用前会自动备份原设置。", false);
             return Sheet(pause ? "确认应用日常模式" : "确认应用 ACE 模式",
-                "请先退出使用 ACE 的游戏和启动器。如果仍在运行，请取消。", rows, "已退出，确认应用");
+                "无需手动退出 ACE 托盘。若仍在对局，请取消本次操作。", rows, "确认应用");
         }
 
         private async Task ApplySelected()
         {
-            if (busy || !CanApply) return;
+            if (exitWait != null)
+            {
+                exitWait.Cancel();
+                apply.IsEnabled = false;
+                SetMessage("正在停止等待，模式未更改。",false);
+                return;
+            }
+            if (busy || (!CanApply && !CanAssist)) return;
             Mode target = selected.Value;
+            if (!await PrepareSwitch(target) || closed || !CanApply || selected != target) return;
             Plan approved = Current;
             if (ApplyWindow(target, approved).ShowDialog() != true || closed) return;
             applying = true;
@@ -501,7 +522,7 @@ namespace LocalAceSwitch
             panel.Children.Add(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap,
                 Foreground = warning ? Alert : Muted, Margin = new Thickness(0,10,0,0), LineHeight = 21 });
         }
-        private Window Sheet(string heading, string subheading, StackPanel body, string confirm)
+        private Window Sheet(string heading, string subheading, StackPanel body, string confirm, Action<Button> setup = null)
         {
             var area = SystemParameters.WorkArea;
             var dialog = new Window {
@@ -526,6 +547,7 @@ namespace LocalAceSwitch
                 var ok = new Button { Content = confirm, MinWidth = 110, Background = ColorOf("#00796F"), BorderBrush = ColorOf("#00796F"),
                     Foreground = Brushes.White, Tag = "Primary", Margin = new Thickness(10,0,0,0),
                     Style = (Style)Window.FindResource(typeof(Button)) };
+                if (setup != null) setup(ok);
                 ok.Click += delegate { dialog.DialogResult = true; };
                 bottom.Children.Add(ok);
             }
@@ -609,7 +631,7 @@ namespace LocalAceSwitch
             if (state.Components != null && !String.IsNullOrWhiteSpace(state.Components.Detail))
                 Note(list,state.Components.Detail,false);
             Note(list,"已保存的模式决定后续启动，当前状态以本次检查为准。不同版本的组件可能不同，无法核实的组件保持原样。",false);
-            if (state.LegacyDaily) Note(list,"当前仍沿用旧版日常配置。退出游戏和启动器后，可在主窗口重新应用日常模式。",true);
+            if (state.LegacyDaily) Note(list,"当前仍沿用旧版日常配置。可在主窗口重新应用日常模式。",true);
             Row(list,"ACE 重复安装检查", state.Duplicates.Summary, state.Duplicates.Warning ? Alert : Accent);
             Note(list,state.Duplicates.Detail,state.Duplicates.Warning);
             foreach (var evidence in state.Duplicates.Evidence) Note(list,evidence,false);
@@ -619,7 +641,7 @@ namespace LocalAceSwitch
             Note(list,"可在「游戏自启」查找支持的游戏。切换模式不会修改内存完整性，也不要求安装某款游戏。",false);
             string summary = "日常模式" + (state.Daily.Issues.Count == 0 ? "可用" :
                 Diagnostics.OnlyOccupied(state.Daily) ? "暂有占用" : "需检查") + "　·　ACE 模式" +
-                (state.Ace.Issues.Count == 0 ? "可用" : "需检查") + "　·　" + state.Checked.ToString("HH:mm:ss");
+                (state.Ace.Issues.Count == 0 ? "可用" : Diagnostics.OnlyOccupied(state.Ace) ? "暂有占用" : "需检查") + "　·　" + state.Checked.ToString("HH:mm:ss");
             return Sheet("故障诊断", summary, list, null);
         }
         private async Task Diagnose()

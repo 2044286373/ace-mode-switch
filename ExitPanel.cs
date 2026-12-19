@@ -1,0 +1,140 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+
+namespace LocalAceSwitch
+{
+    internal sealed partial class ModeWindow
+    {
+        private CancellationTokenSource exitWait;
+        private bool CanAssist
+        {
+            get { return selected.HasValue && state != null && ExitAssist.Available(selected.Value,Current,state.Components); }
+        }
+
+        private Window ExitReview(List<ExitTarget> targets, List<ExitTarget> approved)
+        {
+            var body = new StackPanel();
+            var boxes = new List<CheckBox>();
+            bool launcherOnly = targets.Count == 1 && !targets[0].Game && state.Components.GameProcesses == 1;
+            if (targets.Count > 0)
+            {
+                body.Children.Add(Line("选择要正常关闭的窗口",Ink,true));
+                foreach (var target in targets)
+                {
+                    var label = Line((target.Game ? "游戏　" : "启动器　") + target.Name,Ink,true);
+                    var info = new StackPanel();
+                    info.Children.Add(label);
+                    var file = Line(System.IO.Path.GetFileName(target.Path) + "   ·   PID " + target.Pid,Muted);
+                    file.FontSize = 12;
+                    info.Children.Add(file);
+                    var box = new CheckBox { Content=info, ToolTip=target.Path, IsChecked=launcherOnly,
+                        VerticalContentAlignment=VerticalAlignment.Center, Margin=new Thickness(0,12,0,2),
+                        Padding=new Thickness(7,0,0,0) };
+                    System.Windows.Automation.AutomationProperties.SetName(box,label.Text);
+                    boxes.Add(box);
+                    body.Children.Add(box);
+                }
+                Note(body,"请先结束对局、保存进度。游戏默认不勾选。若弹出退出确认，请在对应窗口处理。",true);
+            }
+            else if (state.Components.GameActive)
+                body.Children.Add(Line("没有可核实的游戏或启动器窗口。请在程序内正常退出，助手会自动复查。",Ink));
+            else
+                body.Children.Add(Line("游戏窗口已关闭，仍有组件在运行。可以等待它自行结束。",Ink));
+            if (state.Components.GameActive)
+                Note(body,"若启动器缩到右下角，请从它的托盘菜单退出。ACE 托盘可以保留。",false);
+            Note(body,"最多等待 30 秒，可以随时停止。检查通过后再确认模式变更。",false);
+            Button ok = null;
+            string subtitle = "准备切换到" + Engine.Name(selected.Value) +
+                (targets.Count > 0 ? "。只向勾选的窗口发送一次关闭请求。" : "。本次只等待并检查运行状态。");
+            var dialog = Sheet("协助退出",subtitle,body,"仅等待退出",button => ok=button);
+            Action update = () => {
+                int n = boxes.Count(x => x.IsChecked == true);
+                ok.Content = n == 0 ? "仅等待退出" : "请求关闭 " + n + " 个窗口";
+            };
+            foreach (var box in boxes)
+            {
+                box.Checked += delegate { update(); };
+                box.Unchecked += delegate { update(); };
+            }
+            update();
+            dialog.Closed += delegate {
+                if (dialog.DialogResult != true) return;
+                for (int i = 0; i < boxes.Count; ++i)
+                    if (boxes[i].IsChecked == true) approved.Add(targets[i]);
+            };
+            return dialog;
+        }
+
+        private async Task<bool> PrepareSwitch(Mode target)
+        {
+            SetBusy(true);
+            notice = null;
+            SetMessage("正在复查占用和可正常关闭的窗口…",false);
+            try
+            {
+                var before = await Task.Run(() => Engine.Inspect());
+                if (closed) return false;
+                Display(before);
+                if (!CanAssist) return CanApply;
+                var choices = before.Components.GameActive ? await Task.Run(() => ExitWindows.Find()) : new List<ExitTarget>();
+                if (closed) return false;
+                var approved = new List<ExitTarget>();
+                Window.Cursor = null;
+                if (ExitReview(choices,approved).ShowDialog() != true || closed) return false;
+                using (var cancel = new CancellationTokenSource())
+                {
+                    exitWait = cancel;
+                    apply.IsEnabled = true;
+                    apply.Content = "停止等待";
+                    SetMessage(approved.Count == 0 ? "正在等待退出…" : "正在核对所选窗口并请求正常关闭…",false);
+                    Action<string> progress = text => Window.Dispatcher.BeginInvoke(new Action(delegate {
+                        if (!closed && exitWait == cancel && !cancel.IsCancellationRequested) SetMessage(text,false);
+                    }));
+                    var result = await Task.Run(() => ExitAssist.Run(target,approved,cancel.Token,
+                        ComponentReport.Inspect,ExitWindows.Request,progress));
+                    if (closed) return false;
+                    if (result == ExitResult.Cancelled || cancel.IsCancellationRequested)
+                    {
+                        SetMessage("已停止等待，模式未更改。已发出的关闭请求无法撤回。",false);
+                        return false;
+                    }
+                    SetMessage("正在重新核对模式和启动设置…",false);
+                    var after = await Task.Run(() => Engine.Inspect());
+                    if (closed) return false;
+                    Display(after);
+                    if (cancel.IsCancellationRequested) { SetMessage("已停止等待，模式未更改。",false); return false; }
+                    if (result != ExitResult.Ready)
+                    {
+                        if (result == ExitResult.TimedOut && CanAssist)
+                            SetMessage("等待超时，模式未更改。" + ExitAssist.Remaining(after.Components,target),false);
+                        else if (CanApply) SetMessage("本次等待已结束。请核对变更后再应用。",false);
+                        return false;
+                    }
+                    return CanApply;
+                }
+            }
+            catch (Exception e)
+            {
+                if (!closed) SetMessage(Engine.PermissionFailure(e) ? Engine.DeniedStatus :
+                    "协助退出未完成，模式未更改。请在程序内退出后刷新状态。",true);
+                return false;
+            }
+            finally
+            {
+                exitWait = null;
+                if (!closed)
+                {
+                    if (Object.Equals(apply.Content,"停止等待")) apply.Content = "协助退出…";
+                    SetBusy(false);
+                }
+            }
+        }
+
+    }
+}

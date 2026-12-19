@@ -2,13 +2,13 @@
 
 Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日常使用和游戏前切换启动设置。点选模式可以先看变更清单，确认后才会应用。
 
-**[下载 4.13 离线安装程序（EXE）](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/ACE-Mode-Switch-4.13.0-x64.exe)** · [更新站和校验值](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/) · [构建和测试](#构建和测试)
+**[下载 4.14 离线安装程序（EXE）](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/ACE-Mode-Switch-4.14.0-x64.exe)** · [更新站和校验值](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/) · [构建和测试](#构建和测试)
 
 ## 开始使用
 
 1. 下载安装程序，核对 SHA-256 后双击完整 EXE，按 Windows 提示确认管理员授权。程序目录和数据目录可以分开选择。首次安装默认创建桌面快捷方式，升级时沿用原选择。
 2. 看到「安装完成」后，点「打开软件」，或在开始菜单搜索 **ACE 模式切换**。若安装失败，点「查看原因」并记下错误码。若向导未能启动，请记录 EXE 显示的提示。
-3. 退出游戏和启动器，查看首页的已保存模式与当前状态。选中目标模式，点「查看详情」核对清单，再决定是否应用。需要重启时先保存其他工作。
+3. 先结束对局并保存进度，查看首页的已保存模式与当前状态。选中目标模式，点「查看详情」核对清单，再决定是否应用。需要重启时先保存其他工作。
 
 | 模式 | 适用场景 | 游戏自启 |
 | --- | --- | --- |
@@ -16,6 +16,15 @@ Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日�
 | ACE 模式 | 玩游戏前恢复对应的启动配置 | 按已选项目运行 |
 
 工具需要管理员权限。请勿在游戏运行期间切换模式，也不要把配置已保存当作运行状态已改变。进入游戏前请按提示重启并复核状态。第三方游戏或 ACE 更新可能改变组件和启动配置。
+
+### 协助退出
+
+1. 选择要切换的模式。若只剩程序占用，点 **协助退出**。ACE 托盘和状态稳定的预启动驱动可以保留。
+2. 勾选要正常关闭的窗口。游戏默认不勾选。只有单个已核实的专用启动器且没有其他游戏相关进程时，才默认勾选启动器。也可不勾选，选择 **仅等待退出**。
+3. 如游戏提示确认，请自行处理。若启动器缩到托盘，请从它的菜单退出。助手最多等待约 30 秒，自动复查，可随时停止等待。已经发出的关闭请求无法撤回。
+4. 占用解除后，核对变更并点 **确认应用**。取消、超时或检查未通过都不会保存模式。保存前会再次检查。
+
+只会请求当前账户和会话中路径、签名及窗口身份均通过核验的游戏主窗口或专用启动器正常关闭。部分游戏和后台程序需要自行退出。不会强关进程、停止服务或卸载驱动。独立识别规则不能授权退出窗口。
 
 ### 安装遇到问题
 
@@ -34,13 +43,13 @@ Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日�
 
 ## 下载校验
 
-4.13 的公开安装包还没有 Windows 发布者签名。请从上面的更新站获取文件，并在下载目录运行以下命令。
+4.14 的公开安装包还没有 Windows 发布者签名。请从上面的更新站获取文件，并在下载目录运行以下命令。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.13.0-x64.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.14.0-x64.exe
 ```
 
-该版本 EXE 的 SHA-256 为 `C87F2F9AA2CB66457F86B700DDDB828181C67ADC5A5EEEFDE504DCA926AE36AA`。自行编译会生成新的包标识，文件哈希会不同。
+该版本 EXE 的 SHA-256 为 `C6BA65C46A018F04F61BE6F8BB2814D6D797AFFC526094844F6477882D88E765`。自行编译会生成新的包标识，文件哈希会不同。
 
 ## 构建和测试
 
@@ -66,6 +75,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.13.0-x64.exe
 | 入口 | 用途 |
 | --- | --- |
 | [Main.xaml](Main.xaml) 和 [ModeUI.cs](ModeUI.cs) | 主窗口、状态显示和交互 |
+| [ExitAssist.cs](ExitAssist.cs)、[ExitWindows.cs](ExitWindows.cs) 和 [ExitPanel.cs](ExitPanel.cs) | 占用复查、普通窗口核验和退出确认 |
 | [Engine.cs](Engine.cs) 和 [Plan.cs](Plan.cs) | 配置检查、变更预览和应用 |
 | [ModeLogin.cs](ModeLogin.cs) | 登录核对和游戏自启 |
 | [BackupCenter.cs](BackupCenter.cs) 和 [BackupCatalog.cs](BackupCatalog.cs) | 备份界面和校验 |

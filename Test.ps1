@@ -11,7 +11,7 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     & .\Build.ps1
     $checks = @('SetupResultTests','UpdateTests','RuleTests','BackupCatalogTests','SingleInstanceTests',
-        'PauseTests','LoginPathTests','ComponentReportTests','DiagnosticsTests','RecoveryTests')
+        'PauseTests','LoginPathTests','ComponentReportTests','ExitAssistTests','ExitWindowsTests','DiagnosticsTests','RecoveryTests')
     foreach ($check in $checks) {
         & ".\$check.exe"
         if ($LASTEXITCODE -ne 0) { throw "$check failed ($LASTEXITCODE)" }

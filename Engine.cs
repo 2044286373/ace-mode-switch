@@ -133,12 +133,7 @@ namespace LocalAceSwitch
 
         internal static bool PermissionFailure(Exception error)
         {
-            for (var e = error; e != null; e = e.InnerException)
-                if (e is UnauthorizedAccessException || e is System.Security.SecurityException ||
-                    e.HResult == unchecked((int)0x80070005) ||
-                    (e is System.ComponentModel.Win32Exception && ((System.ComponentModel.Win32Exception)e).NativeErrorCode == 5))
-                    return true;
-            return false;
+            return ComponentReport.AccessDenied(error);
         }
 
         private static Plan InspectMode(Mode mode)
@@ -200,6 +195,7 @@ namespace LocalAceSwitch
                 Object.Equals(state.Daily.Value(Machine,Native,Services+"ACE-BOOT","Start"),3) &&
                 state.Daily.Value(Machine,Native,Run,"ACE-Tray") == null;
             if (state.Daily.Edits.Count != 0) CheckIdle(state.Daily,state.Components);
+            if (state.Ace.Edits.Count != 0) CheckGame(state.Ace,state.Components);
             state.Boot = StartupAudit.BootTime();
             try { state.Duplicates = DuplicateCheck.Inspect(); }
             catch (Exception) { state.Duplicates = new DuplicateReport { Summary = "部分位置无法确认", Detail = "无法核对所有安装目录，请稍后重试。", Warning = true }; }
@@ -314,27 +310,36 @@ namespace LocalAceSwitch
         }
 
 
-        internal const string Occupied = "请先正常退出游戏和启动器，再点刷新。若组件仍在使用，请保存工作并重启后再试。";
+        internal const string Occupied = "仍有占用。可用「协助退出」请求正常关闭游戏和启动器，或等待组件自行释放。";
+        internal const string UnknownUse = "暂时无法确认占用状态。请查看「故障诊断」并刷新，原设置已保留。";
+        internal const string DeniedStatus = "Windows 拒绝读取部分组件状态。请确认管理员授权后刷新，原设置已保留。";
+        internal static void CheckGame(Plan plan,ComponentReport report)
+        {
+            // Restoring startup settings does not require stopping ACE services or the tray.
+            plan.Check(!report.GameUncertain && !report.GameActive,report.GameUncertain ? UnknownUse : Occupied);
+        }
         internal static void CheckIdle(Plan plan,ComponentReport report)
         {
             // A registration must also be one the plan has already excluded
             // from edits as a confirmed missing file, with no saved value.
             plan.Check(report.ResidueMatches(plan.ResidualMissing),
                 "登记与文件检查结果不一致。请刷新状态，核对「故障诊断」。");
-            plan.Check(report.CanPause, report.Unknown ?
-                "无法核对全部占用状态。请退出游戏与启动器，刷新后再试。" :
-                Occupied);
+            plan.Check(report.CanPause, report.ServiceAccessDenied ? DeniedStatus : report.Unknown ? UnknownUse : Occupied);
         }
         internal static void Commit(SystemStore store, Mode mode, Plan preview, bool protect = false)
         {
             if (preview.OpenClient && !ClientInfo.VerifyPublisher(preview.ClientPath))
                 throw new InvalidOperationException("无法验证启动器签名，未修改配置。");
             Plan plan = Build(store, mode, preview.OpenClient);
-            if (mode == Mode.Daily && plan.Edits.Count > 0)
+            if (plan.Edits.Count > 0)
             {
                 var observation = store.ObserveComponents();
-                PausePlan.DescribeCoverage(plan,observation);
-                CheckIdle(plan,observation);
+                if (mode == Mode.Daily)
+                {
+                    PausePlan.DescribeCoverage(plan,observation);
+                    CheckIdle(plan,observation);
+                }
+                else CheckGame(plan,observation);
                 if (plan.Issues.Count != 0) throw new InvalidOperationException(String.Join("\n",plan.Issues));
             }
             if (!preview.Matches(plan))
@@ -414,7 +419,7 @@ namespace LocalAceSwitch
         {
             get
             {
-                if (LegacyDaily) return "保留了旧版按需启动设置。请先退出游戏，再预览并应用新版日常模式。";
+                if (LegacyDaily) return "保留了旧版按需启动设置。可预览并应用新版日常模式。";
                 if (!Saved.HasValue) return "配置与预设不完全匹配。选择一种模式可查看差异。";
                 if (!Helper) return UnreadableFiles.Contains("ModeLogin.exe") ?
                     "无法读取登录检查助手，请核对访问权限。" : "缺少登录检查助手，请修复安装。";
@@ -424,7 +429,7 @@ namespace LocalAceSwitch
                 if (Components == null || Components.Unknown)
                     return "暂时无法确认部分组件的状态，请刷新或查看「故障诊断」。";
                 if (Saved == Mode.Daily && (Components.Busy || Driver != "已停止" || Tray != "未运行"))
-                    return "启动设置已保存。请正常退出游戏和托盘，必要时重启后再核对。";
+                    return "启动设置已保存。无需手动退出 ACE 托盘，重启后再核对运行状态。";
                 if (Daily.CoverageWarning)
                     return "部分组件仍需核对，请打开「故障诊断」查看原因。";
                 if (Audit != null) return "无需为这次更改重启。下次登录时会自动核对并记录结果。";
@@ -438,7 +443,7 @@ namespace LocalAceSwitch
         }
         internal string ReportWithStatus(string status)
         {
-            return "ACE 模式切换 4.13　" + Checked.ToString("yyyy-MM-dd HH:mm:ss") +
+            return "ACE 模式切换 4.14　" + Checked.ToString("yyyy-MM-dd HH:mm:ss") +
                 "\r\n状态　" + status + "\r\n本次开机\r\nACE 预启动驱动　" + Driver +
                 "\r\nACE 托盘　" + Tray + "\r\n内存完整性　" + Integrity +
                 "\r\nACE 安装检查　" + Duplicates.Summary +
@@ -448,7 +453,8 @@ namespace LocalAceSwitch
                 (Daily.CoverageWarning ? "\r\n部分登记仍需核对，请查看故障诊断。" : "") +
                 "\r\n日常模式检查　" + (Daily.Issues.Count == 0 ? "通过" :
                     Daily.Issues.Count == 1 && Daily.Issues[0] == Engine.Occupied ? "暂有占用" : "待核对") +
-                "\r\nACE 模式检查　" + (Ace.Issues.Count == 0 ? "通过" : "待核对") +
+                "\r\nACE 模式检查　" + (Ace.Issues.Count == 0 ? "通过" :
+                    Ace.Issues.Count == 1 && Ace.Issues[0] == Engine.Occupied ? "暂有占用" : "待核对") +
                 "\r\n原设置备份　" + (HasBackup ? "已保存" : "尚无") +
                 (Hint == null || Hint == Daily.MissingNotice ? "" : "\r\n" + Hint);
         }

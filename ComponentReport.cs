@@ -14,6 +14,8 @@ namespace LocalAceSwitch
         internal string Summary, Detail, Discovery;
         internal int RuleRevision;
         internal bool Warning, Busy, Unknown, CanPause, GameActive;
+        internal bool GameUncertain, ServiceAccessDenied;
+        internal int GameProcesses, OtherActive;
         // A stopped service and an absent service with a leftover key are
         // different observations. Neither may be inferred from global idleness.
         private HashSet<string> stopped, residue;
@@ -175,6 +177,7 @@ namespace LocalAceSwitch
             private readonly int longestFolder;
             private int tray, ace, game;
             internal bool RegistrationUnknown, ProcessUnknown, GameUnknown, DriverListIncomplete;
+            internal bool ServiceAccessDenied;
 
             private readonly int revision;
             internal Inventory() : this(DiscoveryRules.Active) { }
@@ -302,6 +305,7 @@ namespace LocalAceSwitch
                 if (leftovers.Count > 0) lines.Add("残留登记　" + leftovers.Count + " 项文件缺失，未检测到加载。");
                 if (DriverListIncomplete) lines.Add("无法完整读取本次开机的驱动列表，无法确认缺失的驱动是否仍在运行。");
                 if (RegistrationUnknown || leftovers.Count != residue.Count) lines.Add("部分服务或驱动登记无法读取或状态不一致。");
+                if (ServiceAccessDenied) lines.Add("Windows 拒绝读取部分服务或驱动的状态，无法据此判断是否有程序占用。");
                 if (ProcessUnknown) lines.Add("无法完整核对各登录会话的进程。");
                 if (GameUnknown) lines.Add("部分游戏或启动器的占用状态未知。");
                 lines.Add("仅核对已识别项，未发现活动也不能确认所有游戏和组件均已退出。");
@@ -315,9 +319,21 @@ namespace LocalAceSwitch
                     stopped = confirmed, residue = leftovers,
                     Summary = summary, Detail = String.Join("\r\n",lines), Discovery = DiscoveryText(), RuleRevision = revision,
                     Busy = busy, Unknown = uncertain, Warning = busy || uncertain, GameActive = game > 0,
+                    GameUncertain = GameUnknown || ProcessUnknown, ServiceAccessDenied = ServiceAccessDenied,
+                    GameProcesses = game, OtherActive = drivers.Active + services.Active + ace + boot.Transition,
                     CanPause = !uncertain && !other && boot.Transition == 0
                 };
             }
+        }
+
+        internal static bool AccessDenied(Exception error)
+        {
+            for (var e = error; e != null; e = e.InnerException)
+                if (e is UnauthorizedAccessException || e is System.Security.SecurityException ||
+                    e.HResult == unchecked((int)0x80070005) ||
+                    (e is System.ComponentModel.Win32Exception && ((System.ComponentModel.Win32Exception)e).NativeErrorCode == 5))
+                    return true;
+            return false;
         }
 
         private static void ReadServices(Inventory inventory)
@@ -357,6 +373,7 @@ namespace LocalAceSwitch
                                 try { status = service.Status; }
                                 catch (Exception e)
                                 {
+                                    if (AccessDenied(e)) inventory.ServiceAccessDenied = true;
                                     var start = key.GetValue("Start");
                                     if (type is int && start is int &&
                                         DriverResidue.Check(name,(int)type,(int)start,image,e,DriverResidue.MissingInPlace,()=>loaded.Value))
@@ -368,7 +385,11 @@ namespace LocalAceSwitch
                             }
                         }
                     }
-                    catch (Exception) { inventory.Service(name,driver,null); }
+                    catch (Exception e)
+                    {
+                        if (AccessDenied(e)) inventory.ServiceAccessDenied = true;
+                        inventory.Service(name,driver,null);
+                    }
                 }
                 // A separate, bounded pass may find a service with a new naming
                 // scheme. Its availability must never affect the status checks.

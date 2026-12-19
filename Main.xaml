@@ -139,7 +139,7 @@
           </Canvas>
         </Border>
         <TextBlock Text="ACE 模式切换" VerticalAlignment="Center" FontSize="17" FontWeight="Bold" Margin="10,0,0,0"/>
-        <TextBlock Text="v4.13" VerticalAlignment="Center" FontSize="13" FontFamily="Segoe UI" Margin="8,2,0,0" Foreground="{StaticResource Muted}"/>
+        <TextBlock Text="v4.14" VerticalAlignment="Center" FontSize="13" FontFamily="Segoe UI" Margin="8,2,0,0" Foreground="{StaticResource Muted}"/>
         <Button x:Name="ExitTool" DockPanel.Dock="Right" Style="{StaticResource Link}" Content="退出工具" ToolTip="完全退出，已保存的模式继续生效"/>
         <Border DockPanel.Dock="Right" Width="1" Height="15" Background="{StaticResource Hairline}" Margin="6,0"/>
         <Button x:Name="Updates" DockPanel.Dock="Right" Style="{StaticResource Link}" Content="检查更新" ToolTip="检查软件和识别规则更新"/>
@@ -166,7 +166,7 @@
           </StackPanel>
         </DockPanel>
         <Border x:Name="LegacyNote" Margin="0,10,0,0" Background="#FEEDD6" CornerRadius="7" Padding="12,8" Visibility="Collapsed">
-          <TextBlock Foreground="#96500C" TextWrapping="Wrap" LineHeight="21" Text="仍在使用旧版日常配置。退出游戏和启动器后，可重新应用日常模式。"/>
+          <TextBlock Foreground="#96500C" TextWrapping="Wrap" LineHeight="21" Text="仍在使用旧版日常配置。可预览并重新应用日常模式。"/>
         </Border>
         <Grid Margin="0,20,0,15">
           <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
@@ -189,6 +189,7 @@
                 <TextBlock FontSize="17" FontWeight="Bold" Text="ACE 模式"/>
                 <Border x:Name="ChinaBadge" Style="{StaticResource Pill}" Background="#DBEAFF"><TextBlock FontSize="12" Foreground="#2475CC" Text="已保存"/></Border>
                 <Border x:Name="ChinaIssue" Style="{StaticResource Pill}" Background="#FEEDD6"><TextBlock FontSize="12" Foreground="#96500C" Text="需检查"/></Border>
+                <Border x:Name="ChinaBusy" Style="{StaticResource Pill}" Background="#E9EEF2"><TextBlock FontSize="12" Foreground="{StaticResource Muted}" Text="占用中"/></Border>
               </WrapPanel>
               <TextBlock Margin="0,9,0,0" TextWrapping="Wrap" Foreground="#445E6C" Text="恢复 ACE 和所选游戏自启"/>
             </StackPanel>
