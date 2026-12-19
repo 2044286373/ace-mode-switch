@@ -14,10 +14,40 @@ namespace LocalAceSwitch
         }
         private static ExitTarget Owner(string path)
         {
-            return new ExitTarget { Name="无畏契约",Pid=43,Path=path,Started=100,Window=new IntPtr(42),Tray=true,Icon=3 };
+            return new ExitTarget { Name="无畏契约",Pid=43,Path=path,Started=100,Window=new IntPtr(42),Tray=true,Icon=3,Protocol=TrayProtocol.Electron };
         }
         internal static int Main()
         {
+            var delta = new GameInfo { Name="三角洲行动", Root=@"E:\朋友的游戏\三角洲行动",
+                Evidence=@"E:\朋友的游戏\三角洲行动\DeltaForce\Binaries\Win64\AntiCheatExpert\ACE-Setup64.exe" };
+            string df = delta.Root + @"\Launcher\df_launcher.exe";
+            Check(ExitWindows.Candidates(new List<GameInfo>{delta},new[]{df}).Any(x=>!x.Game && x.Tray && x.Path==df),
+                "dedicated Delta Force launcher without separate startup registration");
+            delta.Launcher=df;
+            Check(ExitWindows.Candidates(new List<GameInfo>{delta},new[]{df}).Count(x=>x.Path==df)==1,"registered DF once only");
+            delta.SteamId="123";
+            Check(!ExitWindows.Candidates(new List<GameInfo>{delta},new[]{df}).Any(x=>!x.Game),"shared store");
+            delta.SteamId=null;
+            delta.Launcher=null;
+            Check(ExitWindows.ProductMatches(delta.Name,df,"Delta Force Launcher","df_launcher.exe",true) &&
+                !ExitWindows.ProductMatches(delta.Name,df,"Delta Force Launcher","df_launcher.exe",false),
+                "translated DF product requires trusted publisher");
+            var extra = new GameInfo { Name="示例星球", Root=@"F:\WeGameApps\rail_apps\Planet",
+                Evidence=@"F:\WeGameApps\rail_apps\Planet\Bin\AntiCheatExpert\ACE-Setup64.exe" };
+            string custom = extra.Root+@"\bin\星球登录器.exe";
+            var auto=ExitWindows.Candidates(new List<GameInfo>{extra},new[]{custom,custom,
+                extra.Root+@"\AntiCheatExpert\Launcher.exe",extra.Root+@"\We GameLauncher.exe",
+                extra.Root+@"\UpdateLauncher.exe",extra.Root+@"\SteamLauncher.exe",extra.Root+@"2\Launcher.exe"});
+            Check(auto.Count==1 && auto[0].Tray && auto[0].Path==custom,"unnamed games with launcher in library");
+            Check(ExitWindows.ProductMatches(extra.Name,custom,"示例星球 Launcher","星球登录器.exe",false) &&
+                !ExitWindows.ProductMatches(extra.Name,custom,"示例星球","other.exe",false) &&
+                !ExitWindows.ProductMatches(extra.Name,custom,"示例星球2","星球登录器.exe",false) &&
+                !ExitWindows.ProductMatches(extra.Name,custom,"WeGame","星球登录器.exe",true),"product validation");
+            Check(LauncherTray.Protocol("Qt5152QWindowTrayIconMessageWindowClass")==TrayProtocol.Qt &&
+                LauncherTray.Protocol("Electron_NotifyIconHostWindow")==TrayProtocol.Electron &&
+                LauncherTray.Protocol("XQt5152QWindowTrayIconMessageWindowClass")==TrayProtocol.Native,"protocols");
+            Check(LauncherTray.IsExitName("退出WeGame",true) && !LauncherTray.IsExitName("退出WeGame") &&
+                !LauncherTray.IsExitName("退出登录",true) && !LauncherTray.IsExitName("退出游戏",true),"platform labels");
             var game = new GameInfo { IsValorant=true, Name="无畏契约", Root=@"E:\朋友的游戏\Valorant",
                 Launcher=@"F:\国服 登录器\ACLOS\aclos-launcher.exe",
                 Evidence=@"E:\朋友的游戏\Valorant\live\ShooterGame\Binaries\Win64\AntiCheatExpert\ACE-Setup64.exe" };
@@ -52,6 +82,28 @@ namespace LocalAceSwitch
             Check(!ExitWindows.Request(target,new CancellationToken(true)),"cancel before request");
             int calls=0,scans=0;
             var idle=new ComponentReport.Inventory().Report();
+            var platform=Owner(@"G:\Tencent\WeGame\WeGame.exe");
+            platform.Name="WeGame";
+            platform.Shared=true;
+            platform.Pid++;
+            Check(!ExitWindows.SameWindow(platform,Owner(platform.Path)),"shared identity");
+            var duplicate=Owner(@"G:\Tencent\WeGame\WeGameApp.exe");
+            duplicate.Shared=true;
+            Check(ExitWindows.DistinctLaunchers(new List<ExitTarget>{platform,duplicate}).Count==0,
+                "two main executables with tray icons are ambiguous");
+            var stages=new List<int>();
+            int tick=0;
+            var flow=ExitAssist.Run(Mode.Daily,new[]{platform,target},CancellationToken.None,()=>++tick<3?occupied:idle,
+                t=>{stages.Add(tick);return true;},delegate{},2000,1,t=>tick<4);
+            Check(flow==ExitResult.Ready && stages.SequenceEqual(new[]{1,3}) && tick==4,"wait for games then shared host");
+            flow=ExitAssist.Run(Mode.Daily,new[]{platform},CancellationToken.None,()=>idle,t=>true,delegate{},70,1,t=>true);
+            Check(flow==ExitResult.TimedOut,"accepting the request does not imply exit");
+            flow=ExitAssist.Run(Mode.Daily,new ExitTarget[0],CancellationToken.None,()=>idle,
+                t=>{throw new Exception();},delegate{},2000,1,t=>true);
+            Check(flow==ExitResult.Ready,"unselected WeGame does not block");
+            flow=ExitAssist.Run(Mode.Ace,new[]{platform},CancellationToken.None,()=>idle,
+                t=>{throw new Exception();},delegate{},2000,1,t=>true);
+            Check(flow==ExitResult.Uncertain,"WeGame only offered on the way to daily");
             var result=ExitAssist.Run(Mode.Daily,new[]{target},CancellationToken.None,()=>++scans<3 ? occupied : idle,
                 t=> {calls++;return true;},delegate {},2000,2);
             Check(result==ExitResult.Ready && calls==1 && scans==3,"wait for all client processes, do not repeat");

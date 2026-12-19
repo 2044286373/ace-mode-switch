@@ -5,10 +5,13 @@ using System.Text;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
+using System.Text.RegularExpressions;
 using System.Windows.Automation;
 
 namespace LocalAceSwitch
 {
+    internal enum TrayProtocol { None, Electron, Qt, Native }
+
     internal static class LauncherTray
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -45,80 +48,130 @@ namespace LocalAceSwitch
             if (!ok) handles.Clear();
             return handles;
         }
-        private static int Icon(IntPtr window,uint id)
+        private static bool Icon(IntPtr window,uint id,out Rect bounds)
         {
             var key = new IconKey { Size=Marshal.SizeOf(typeof(IconKey)), Owner=window, Id=id };
-            Rect bounds;
-            return Shell_NotifyIconGetRect(ref key,out bounds);
+            return Shell_NotifyIconGetRect(ref key,out bounds)==0;
         }
 
         private const string HostClass = "Electron_NotifyIconHostWindow";
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int pid);
         [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern bool PostMessage(IntPtr window,uint message,UIntPtr id,IntPtr notification);
 
-        internal static IntPtr Host(int pid,out uint icon)
+        internal static TrayProtocol Protocol(string name)
         {
-            icon = 0;
-            var hosts = Windows(pid).Where(w => ClassName(w) == HostClass).ToList();
-            if (hosts.Count != 1 || IsWindowVisible(hosts[0])) return IntPtr.Zero;
-            // Match the HWND and ID registered with the shell. No screen coordinates.
-            for (uint id=1; id<=10; ++id)
-                if (Icon(hosts[0],id) == 0)
-                {
-                    if (icon != 0) return IntPtr.Zero;
-                    icon = id;
-                }
-            return icon == 0 ? IntPtr.Zero : hosts[0];
+            if (name==HostClass) return TrayProtocol.Electron;
+            if (Regex.IsMatch(name,@"^Qt[56][A-Za-z0-9_]*TrayIconMessageWindowClass$")) return TrayProtocol.Qt;
+            return TrayProtocol.Native;
         }
 
-        internal static bool Matches(int pid,IntPtr host,uint icon)
+        internal static IntPtr Host(int pid,out uint icon,out TrayProtocol protocol,out bool ambiguous)
+        {
+            icon=0;
+            ambiguous=false;
+            protocol=TrayProtocol.None;
+            IntPtr found=IntPtr.Zero;
+            var windows=Windows(pid);
+            if (windows.Count>64) { ambiguous=true; return IntPtr.Zero; }
+            foreach (IntPtr window in windows)
+            {
+                var kind=Protocol(ClassName(window));
+                // Notification icons may also be owned by the main window.
+                // Query the shell only for this verified process, never guess at callback IDs.
+                Rect bounds;
+                for(uint id=0;id<=16;++id)
+                {
+                    if (!Icon(window,id,out bounds)) continue;
+                    if (kind==TrayProtocol.Native && IsWindowVisible(window)) continue;
+                    if (found!=IntPtr.Zero || (kind==TrayProtocol.Electron && id==0) ||
+                        (kind==TrayProtocol.Qt && id!=0) || (kind!=TrayProtocol.Native && IsWindowVisible(window)))
+                    { ambiguous=true; return IntPtr.Zero; }
+                    found=window;
+                    icon=id;
+                    protocol=kind;
+                }
+            }
+            return found;
+        }
+
+        internal static bool Matches(int pid,IntPtr host,uint icon,TrayProtocol protocol)
         {
             uint live;
-            return pid>0 && host!=IntPtr.Zero && icon!=0 && Host(pid,out live)==host && live==icon;
+            bool ambiguous;
+            TrayProtocol kind;
+            return pid>0 && host!=IntPtr.Zero && protocol!=TrayProtocol.None &&
+                Host(pid,out live,out kind,out ambiguous)==host && !ambiguous && live==icon && protocol==kind;
         }
 
-        private static bool ExitItem(AutomationElement item, int pid)
+        private static bool ExitItem(AutomationElement item, ExitTarget target)
         {
             var info = item.Current;
-            return info.ProcessId == pid && info.IsEnabled && !info.IsOffscreen &&
-                info.ControlType == ControlType.MenuItem && IsExitName(info.Name);
+            return info.ProcessId == target.Pid && info.IsEnabled && !info.IsOffscreen &&
+                info.ControlType == ControlType.MenuItem && IsExitName(info.Name,target.Shared);
         }
 
-        internal static bool IsExitName(string name)
+        internal static bool IsExitName(string name,bool shared=false)
         {
-            return name=="退出" || name=="退出登录器" || name=="退出启动器" ||
-                name=="退出无畏契约登录器" || name=="Exit" || name=="Quit";
+            if (name=="退出" || name=="退出程序" || name=="退出客户端" || name=="Exit" || name=="Quit") return true;
+            if (shared) return name=="退出WeGame" || name=="退出 WeGame" || name=="退出平台" || name=="Exit WeGame";
+            return name=="退出登录器" || name=="退出启动器" || name=="退出无畏契约登录器" ||
+                name=="Exit Launcher" || name=="Quit Launcher";
         }
 
         private static bool MenuWindow(IntPtr hwnd,int pid)
         {
             int owner;
             if (!IsWindowVisible(hwnd) || GetWindowThreadProcessId(hwnd,out owner)==0 || owner!=pid) return false;
-            return ClassName(hwnd)=="Chrome_WidgetWin_2";
+            string cls=ClassName(hwnd);
+            if (cls=="#32768")
+                return GetWindowThreadProcessId(GetForegroundWindow(),out owner)!=0 && owner==pid;
+            return cls=="Chrome_WidgetWin_2" ||
+                Regex.IsMatch(cls,@"^Qt[56][A-Za-z0-9_]*QWindowPopup(?:DropShadow)?(?:SaveBits)?(?:OwnDC)?(?:Icon)?$");
         }
 
-        private static List<AutomationElement> ExitItems(IntPtr menu,int pid)
+        private static List<AutomationElement> ExitItems(IntPtr menu,ExitTarget target)
         {
             var root = AutomationElement.FromHandle(menu);
-            if (root.Current.ProcessId != pid) throw new InvalidOperationException();
+            if (root.Current.ProcessId != target.Pid) throw new InvalidOperationException();
             var items = root.FindAll(TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.MenuItem));
-            return items.Cast<AutomationElement>().Where(x => ExitItem(x,pid)).ToList();
+            return items.Cast<AutomationElement>().Where(x => ExitItem(x,target)).ToList();
         }
 
-        // Electron's Windows notification host dispatches the tray context event.
-        // See electron/shell/browser/ui/win/notify_icon_host.cc. This only opens
-        // the launcher's own menu. Never send menu IDs, global keystrokes or clicks.
+        // The framework-specific callbacks come from Electron notify_icon_host.cc
+        // and Qt qwindowssystemtrayicon.cpp. For other hosts only request the
+        // standard Windows context menu. Never send menu IDs, key presses or clicks.
+        private static bool OpenMenu(ExitTarget target)
+        {
+            int owner;
+            Rect box;
+            var hwnd=target.Window;
+            if (!Icon(hwnd,target.Icon,out box) || GetWindowThreadProcessId(hwnd,out owner)==0 ||
+                owner!=target.Pid || Protocol(ClassName(hwnd))!=target.Protocol) return false;
+            // Only the selected client may bring its own popup or confirmation to the front.
+            AllowSetForegroundWindow(target.Pid);
+            if (target.Protocol==TrayProtocol.Electron)
+                return PostMessage(hwnd,0x8001,new UIntPtr(target.Icon),new IntPtr(0x0204));
+            int x=box.Left+(box.Right-box.Left)/2,y=box.Top+(box.Bottom-box.Top)/2;
+            if (x<Int16.MinValue || x>Int16.MaxValue || y<Int16.MinValue || y>Int16.MaxValue) return false;
+            uint point=unchecked((uint)((x&65535)|(y<<16)));
+            if (target.Protocol==TrayProtocol.Qt)
+                return PostMessage(hwnd,0x8065,new UIntPtr(point),new IntPtr(0x007B));
+            return target.Protocol==TrayProtocol.Native && !IsWindowVisible(hwnd) &&
+                PostMessage(hwnd,0x007B,new UIntPtr(unchecked((ulong)hwnd.ToInt64())),new IntPtr(unchecked((int)point)));
+        }
+
         internal static bool Exit(ExitTarget target,CancellationToken stop,Func<bool> verify)
         {
             int pid = target.Pid;
             if (target.Game || !target.Tray || stop.IsCancellationRequested ||
-                !Matches(pid,target.Window,target.Icon)) return false;
+                !Matches(pid,target.Window,target.Icon,target.Protocol)) return false;
             var all = Windows(pid);
             if (!all.Contains(target.Window)) return false;
             var before = new HashSet<IntPtr>(all.Where(IsWindowVisible));
-            if (stop.IsCancellationRequested ||
-                !PostMessage(target.Window,0x8001,new UIntPtr(target.Icon),new IntPtr(0x0204))) return false;
+            if (stop.IsCancellationRequested || !OpenMenu(target)) return false;
             var timer = Stopwatch.StartNew();
             while (timer.ElapsedMilliseconds < 3000 && !stop.WaitHandle.WaitOne(120))
             {
@@ -126,16 +179,16 @@ namespace LocalAceSwitch
                 if (menus.Count == 0) continue;
                 if (menus.Count != 1) return false;
                 IntPtr menu = menus[0];
-                var exits = ExitItems(menu,pid);
+                var exits = ExitItems(menu,target);
                 if (exits.Count == 0) continue;
                 if (exits.Count != 1 || stop.IsCancellationRequested || !verify() ||
                     stop.IsCancellationRequested || timer.ElapsedMilliseconds >= 5000 ||
                     !Windows(pid).Where(w => !before.Contains(w) && MenuWindow(w,pid)).SequenceEqual(new[]{menu})) return false;
-                var live = ExitItems(menu,pid);
+                var live = ExitItems(menu,target);
                 object action;
                 if (live.Count != 1 || !Automation.Compare(exits[0],live[0]) ||
                     !live[0].TryGetCurrentPattern(InvokePattern.Pattern,out action) ||
-                    !MenuWindow(menu,pid) || !ExitItem(live[0],pid) ||
+                    !MenuWindow(menu,pid) || !ExitItem(live[0],target) ||
                     timer.ElapsedMilliseconds >= 5000 || stop.IsCancellationRequested) return false;
                 ((InvokePattern)action).Invoke();
                 return true;

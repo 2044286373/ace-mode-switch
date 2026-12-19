@@ -16,6 +16,17 @@ namespace LocalAceSwitch
         internal bool Warning, Busy, Unknown, CanPause, GameActive;
         internal bool GameUncertain, ServiceAccessDenied;
         internal int GameProcesses, TrayClientProcesses, OtherActive;
+        // Local-only detail for consent and rechecks. Never include file paths in the copied report.
+        private Dictionary<string,int> activePaths;
+        internal IEnumerable<string> ActiveGamePaths
+        {
+            get { return activePaths==null ? (IEnumerable<string>)new string[0] : activePaths.Keys; }
+        }
+        internal int CountAt(string path)
+        {
+            int count;
+            return activePaths!=null && !String.IsNullOrEmpty(path) && activePaths.TryGetValue(path,out count) ? count : 0;
+        }
         // A stopped service and an absent service with a leftover key are
         // different observations. Neither may be inferred from global idleness.
         private HashSet<string> stopped, residue;
@@ -170,6 +181,7 @@ namespace LocalAceSwitch
             private readonly HashSet<string> roots = new HashSet<string>(Same);
             private readonly HashSet<string> launchers = new HashSet<string>(Same);
             private readonly HashSet<string> trayClients = new HashSet<string>(Same);
+            private readonly Dictionary<string,int> running = new Dictionary<string,int>(Same);
             private readonly HashSet<string> possible = new HashSet<string>(Same);
             private readonly SortedSet<string> discoveries = new SortedSet<string>(Same);
             private readonly HashSet<string> hintNames = new HashSet<string>(Same);
@@ -248,6 +260,7 @@ namespace LocalAceSwitch
                 if (!String.IsNullOrEmpty(item.Launcher) && String.IsNullOrEmpty(item.SteamId))
                 {
                     launchers.Add(item.Launcher);
+                    if (!item.IsValorant) trayClients.Add(item.Launcher);
                     Candidate(item.Launcher);
                     string trayClient = item.TrayLauncher;
                     if (trayClient != null)
@@ -285,11 +298,19 @@ namespace LocalAceSwitch
                 if (launchers.Contains(path))
                 {
                     if (trayClients.Contains(path)) clientParts++;
-                    game++;
+                    CountGame(path);
                     return;
                 }
                 foreach (string root in roots)
-                    if (path.StartsWith(root,StringComparison.OrdinalIgnoreCase)) { game++; return; }
+                    if (path.StartsWith(root,StringComparison.OrdinalIgnoreCase)) { CountGame(path); return; }
+            }
+
+            private void CountGame(string path)
+            {
+                int n;
+                running.TryGetValue(path,out n);
+                running[path]=n+1;
+                game++;
             }
 
             private string Processes(int count)
@@ -334,6 +355,7 @@ namespace LocalAceSwitch
                     Busy = busy, Unknown = uncertain, Warning = busy || uncertain, GameActive = game > 0,
                     GameUncertain = GameUnknown || ProcessUnknown, ServiceAccessDenied = ServiceAccessDenied,
                     GameProcesses = game, TrayClientProcesses = clientParts,
+                    activePaths = new Dictionary<string,int>(running,Same),
                     OtherActive = drivers.Active + services.Active + ace + boot.Transition,
                     CanPause = !uncertain && !other && boot.Transition == 0
                 };

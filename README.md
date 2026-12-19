@@ -2,7 +2,7 @@
 
 Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日常使用和游戏前切换启动设置。点选模式可以先看变更清单，确认后才会应用。
 
-**[下载 4.15 离线安装程序（EXE）](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/ACE-Mode-Switch-4.15.0-x64.exe)** · [更新站和校验值](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/) · [构建和测试](#构建和测试)
+**[下载 4.16 离线安装程序（EXE）](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/ACE-Mode-Switch-4.16.0-x64.exe)** · [更新站和校验值](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/) · [构建和测试](#构建和测试)
 
 ## 开始使用
 
@@ -19,14 +19,17 @@ Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日�
 
 ### 协助退出
 
-1. 先结束对局并保存进度。选择模式后，若只剩程序占用，点 **协助退出**。ACE 托盘和状态稳定的预启动驱动可以保留。
-2. 选择要关闭的程序。游戏默认不勾选。只剩一个已核实的专用启动器及其辅助进程时，会预先勾选启动器。清空勾选可选择 **仅等待退出**。
-3. 国服《无畏契约》登录器缩到托盘后，可勾选 **托盘启动器　无畏契约**，点击 **请求退出**。工具会通过登录器自己的菜单请求正常退出。如有确认框，请自行确认。
-4. 工具会自动复查约 30 秒。可以随时停止等待，已发出的请求无法撤回。占用解除后核对变更并点 **确认应用**。取消、超时或检查未通过都不会保存模式。
+1. 先结束对局并保存进度。选择模式后，如果只剩程序占用，点 **协助退出**。ACE 托盘和状态稳定的预启动驱动可以保留。
+2. 勾选要关闭的程序。游戏默认不勾选。只剩一个已核实的专用启动器及其辅助进程时，工具会预先勾选启动器。清空勾选可选择 **仅等待退出**。
+3. 选择 **托盘启动器** 后点 **请求退出**。工具会通过启动器自己的菜单请求正常退出。如有确认框，请自行处理。
+4. 切回日常模式时，符合条件的 **WeGame** 会单列为共享平台，默认保留。确认没有其他游戏或下载任务后，可主动勾选它。它会等已识别的游戏退出后再收到请求。若只有 WeGame，点 **保留并继续** 即可跳过这一步。
+5. 工具最多等待约 30 秒，会复查程序是否真的退出。可以随时停止等待，已发出的请求无法撤回。占用解除后核对变更并点 **确认应用**。取消、超时或检查未通过都不会保存模式。
 
-托盘退出目前只适配国服《无畏契约》登录器。工具按这台电脑的安装登记核对路径，游戏和登录器可以分装在不同盘。只有当前账户和会话中通过签名及身份核验的程序才能接收请求。无法确认图标或菜单时，请手动从托盘退出。其他启动器仍支持已核实的普通窗口。
+每台电脑按自己的安装登记、游戏目录和活动进程查找启动器。工具只向当前账户和会话中通过路径、产品、签名和图标归属核验的启动器发出托盘退出请求。游戏内的独立启动器也可按产品名识别，无需为每款游戏写一条规则。托盘识别不会新增开机自启项。
 
-工具不会强关进程、停止服务或卸载驱动。独立识别规则不能授权关闭程序。
+国服《无畏契约》登录器曾成功实机退出。其他游戏（含《三角洲行动》）和 WeGame 的兼容性取决于客户端版本。4.16 使用模拟程序测试了 Electron、Qt 和 Windows 标准菜单的退出流程。找不到图标、菜单不受支持或存在多个退出项时，请从托盘手动退出。
+
+工具不强关进程，不会停止服务或卸载驱动。Steam 等其他共享平台不接收请求。在线识别规则不能授权工具关闭程序。
 
 ### 安装遇到问题
 
@@ -45,13 +48,13 @@ Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日�
 
 ## 下载校验
 
-4.15 的公开安装包还没有 Windows 发布者签名。请从上面的更新站获取文件，并在下载目录运行以下命令。
+4.16 的公开安装包还没有 Windows 发布者签名。请从上面的更新站获取文件，并在下载目录运行以下命令。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.15.0-x64.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.16.0-x64.exe
 ```
 
-该版本 EXE 的 SHA-256 为 `CDEF772274526BB34E11CEEDB0F1BF5075AACE269A30BF4DD92868545D538266`。自行编译会生成新的包标识，文件哈希会不同。
+该版本 EXE 的 SHA-256 为 `7B468D5D9A762D16614DA4E575E34112AFDDCC320910802B416190024862E738`。自行编译会生成新的包标识，文件哈希会不同。
 
 ## 构建和测试
 
@@ -77,7 +80,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.15.0-x64.exe
 | 入口 | 用途 |
 | --- | --- |
 | [Main.xaml](Main.xaml) 和 [ModeUI.cs](ModeUI.cs) | 主窗口、状态显示和交互 |
-| [ExitAssist.cs](ExitAssist.cs)、[ExitWindows.cs](ExitWindows.cs)、[LauncherTray.cs](LauncherTray.cs) 和 [ExitPanel.cs](ExitPanel.cs) | 占用复查、窗口与托盘菜单核验、退出确认 |
+| [ExitAssist.cs](ExitAssist.cs)、[ExitWindows.cs](ExitWindows.cs)、[LauncherTray.cs](LauncherTray.cs)、[WeGameRegistration.cs](WeGameRegistration.cs) 和 [ExitPanel.cs](ExitPanel.cs) | 占用复查、窗口与托盘菜单核验、退出确认 |
 | [Engine.cs](Engine.cs) 和 [Plan.cs](Plan.cs) | 配置检查、变更预览和应用 |
 | [ModeLogin.cs](ModeLogin.cs) | 登录核对和游戏自启 |
 | [BackupCenter.cs](BackupCenter.cs) 和 [BackupCatalog.cs](BackupCatalog.cs) | 备份界面和校验 |

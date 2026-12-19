@@ -242,6 +242,8 @@ internal static class CheckInstalledUI
         options.RemoveAt(0);
         Put(report,"GameProcesses",7);
         Put(report,"TrayClientProcesses",7);
+        Put(report,"activePaths", new System.Collections.Generic.Dictionary<string,int>(StringComparer.OrdinalIgnoreCase) {
+            { (string)Field(options[0],"Path"),7 } });
         PreviewWindow((Window)type.GetMethod("ExitReview",Private).Invoke(ui,new object[]{options,selected}),
             prefix+"-tray-exit",delegate(Window dialog) {
                 var dock=(DockPanel)dialog.Content;
@@ -252,6 +254,21 @@ internal static class CheckInstalledUI
                 box.IsChecked=false;
                 Require((string)ok.Content=="仅等待退出","unchecked tray launcher");
             });
+        Put(options[0],"Shared",true);
+        Put(options[0],"Name","WeGame");
+        Put(options[0],"Path",@"E:\WeGame\WeGame.exe");
+        PreviewWindow((Window)type.GetMethod("ExitReview",Private).Invoke(ui,new object[]{options,selected}),
+            prefix+"-shared-exit",delegate(Window dialog) {
+                var dock=(DockPanel)dialog.Content;
+                var body=(StackPanel)((ScrollViewer)dock.Children[2]).Content;
+                var box=body.Children.OfType<CheckBox>().Single();
+                var ok=(Button)((StackPanel)dock.Children[1]).Children[1];
+                Require(box.IsChecked==false && ShowsText(dialog,"WeGame 可保留"),"opt-in shared platform");
+                box.IsChecked=true;
+                Require((string)ok.Content=="请求退出 1 个程序","explicit consent");
+                box.IsChecked=false;
+            });
+        Put(report,"activePaths",null);
         Put(report,"TrayClientProcesses",0);
         issues.Add("其他核验问题");
         render();
@@ -262,6 +279,14 @@ internal static class CheckInstalledUI
         Put(report,"CanPause",true);
         render();
         Require((bool)Field(ui,"CanApply") && !(bool)Field(ui,"CanAssist"),"Tray-only must not require exit");
+        PreviewWindow((Window)type.GetMethod("ExitReview",Private).Invoke(ui,new object[]{options,selected}),
+            prefix+"-optional-platform",delegate(Window dialog) {
+                var dock=(DockPanel)dialog.Content;
+                var body=(StackPanel)((ScrollViewer)dock.Children[2]).Content;
+                var ok=(Button)((StackPanel)dock.Children[1]).Children[1];
+                Require(body.Children.OfType<CheckBox>().Single().IsChecked==false && (string)ok.Content=="保留并继续",
+                    "WeGame can be kept without waiting");
+            });
         Put(state,"Components",previous);
         render();
         Console.WriteLine("PASS occupied preview, cancel, launcher-only consent, mixed blockers and tray-only confirmation");
