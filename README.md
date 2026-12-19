@@ -2,7 +2,7 @@
 
 Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日常使用和游戏前切换启动设置。点选模式可以先看变更清单，确认后才会应用。
 
-**[下载 4.14 离线安装程序（EXE）](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/ACE-Mode-Switch-4.14.0-x64.exe)** · [更新站和校验值](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/) · [构建和测试](#构建和测试)
+**[下载 4.15 离线安装程序（EXE）](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/ACE-Mode-Switch-4.15.0-x64.exe)** · [更新站和校验值](https://ace-mode-updates.mighty-cream-5687.chatgpt.site/) · [构建和测试](#构建和测试)
 
 ## 开始使用
 
@@ -19,12 +19,14 @@ Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日�
 
 ### 协助退出
 
-1. 选择要切换的模式。若只剩程序占用，点 **协助退出**。ACE 托盘和状态稳定的预启动驱动可以保留。
-2. 勾选要正常关闭的窗口。游戏默认不勾选。只有单个已核实的专用启动器且没有其他游戏相关进程时，才默认勾选启动器。也可不勾选，选择 **仅等待退出**。
-3. 如游戏提示确认，请自行处理。若启动器缩到托盘，请从它的菜单退出。助手最多等待约 30 秒，自动复查，可随时停止等待。已经发出的关闭请求无法撤回。
-4. 占用解除后，核对变更并点 **确认应用**。取消、超时或检查未通过都不会保存模式。保存前会再次检查。
+1. 先结束对局并保存进度。选择模式后，若只剩程序占用，点 **协助退出**。ACE 托盘和状态稳定的预启动驱动可以保留。
+2. 选择要关闭的程序。游戏默认不勾选。只剩一个已核实的专用启动器及其辅助进程时，会预先勾选启动器。清空勾选可选择 **仅等待退出**。
+3. 国服《无畏契约》登录器缩到托盘后，可勾选 **托盘启动器　无畏契约**，点击 **请求退出**。工具会通过登录器自己的菜单请求正常退出。如有确认框，请自行确认。
+4. 工具会自动复查约 30 秒。可以随时停止等待，已发出的请求无法撤回。占用解除后核对变更并点 **确认应用**。取消、超时或检查未通过都不会保存模式。
 
-只会请求当前账户和会话中路径、签名及窗口身份均通过核验的游戏主窗口或专用启动器正常关闭。部分游戏和后台程序需要自行退出。不会强关进程、停止服务或卸载驱动。独立识别规则不能授权退出窗口。
+托盘退出目前只适配国服《无畏契约》登录器。工具按这台电脑的安装登记核对路径，游戏和登录器可以分装在不同盘。只有当前账户和会话中通过签名及身份核验的程序才能接收请求。无法确认图标或菜单时，请手动从托盘退出。其他启动器仍支持已核实的普通窗口。
+
+工具不会强关进程、停止服务或卸载驱动。独立识别规则不能授权关闭程序。
 
 ### 安装遇到问题
 
@@ -43,13 +45,13 @@ Windows 10 / 11 x64 上的桌面工具，用于查看 ACE 运行状态，在日�
 
 ## 下载校验
 
-4.14 的公开安装包还没有 Windows 发布者签名。请从上面的更新站获取文件，并在下载目录运行以下命令。
+4.15 的公开安装包还没有 Windows 发布者签名。请从上面的更新站获取文件，并在下载目录运行以下命令。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.14.0-x64.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.15.0-x64.exe
 ```
 
-该版本 EXE 的 SHA-256 为 `C6BA65C46A018F04F61BE6F8BB2814D6D797AFFC526094844F6477882D88E765`。自行编译会生成新的包标识，文件哈希会不同。
+该版本 EXE 的 SHA-256 为 `CDEF772274526BB34E11CEEDB0F1BF5075AACE269A30BF4DD92868545D538266`。自行编译会生成新的包标识，文件哈希会不同。
 
 ## 构建和测试
 
@@ -75,7 +77,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\ACE-Mode-Switch-4.14.0-x64.exe
 | 入口 | 用途 |
 | --- | --- |
 | [Main.xaml](Main.xaml) 和 [ModeUI.cs](ModeUI.cs) | 主窗口、状态显示和交互 |
-| [ExitAssist.cs](ExitAssist.cs)、[ExitWindows.cs](ExitWindows.cs) 和 [ExitPanel.cs](ExitPanel.cs) | 占用复查、普通窗口核验和退出确认 |
+| [ExitAssist.cs](ExitAssist.cs)、[ExitWindows.cs](ExitWindows.cs)、[LauncherTray.cs](LauncherTray.cs) 和 [ExitPanel.cs](ExitPanel.cs) | 占用复查、窗口与托盘菜单核验、退出确认 |
 | [Engine.cs](Engine.cs) 和 [Plan.cs](Plan.cs) | 配置检查、变更预览和应用 |
 | [ModeLogin.cs](ModeLogin.cs) | 登录核对和游戏自启 |
 | [BackupCenter.cs](BackupCenter.cs) 和 [BackupCatalog.cs](BackupCatalog.cs) | 备份界面和校验 |

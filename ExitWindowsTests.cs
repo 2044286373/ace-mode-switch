@@ -29,7 +29,8 @@ namespace LocalAceSwitch
                 Evidence = @"D:\Example\Project\Binaries\Win64\AntiCheatExpert\ACE-Setup64.exe" };
             var games = new List<GameInfo> { a, v };
             var options = ExitWindows.Candidates(games);
-            Check(options.Count(x => x.Game) == 3 && options.Count(x => !x.Game) == 2,"Missing dedicated targets");
+            Check(options.Count(x => x.Game) == 3 && options.Count(x => !x.Game) == 3,"Missing signed tray launcher target");
+            Check(options.Count(x=>x.Path == @"D:\Example\ACLOS\Launcher\无畏契约登录器.exe")==1,"Resolve actual tray executable relative to registration");
             Check(options.Count(x => x.Game && x.Path.EndsWith(@"Project\Binaries\Win64\Project-Win64-Shipping.exe")) == 1,
                 "Generic games require the expected game layout");
             Check(options.All(x => !x.Path.Contains("AntiCheatExpert")),"Must not select security components");

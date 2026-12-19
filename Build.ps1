@@ -15,10 +15,13 @@ try {
     if ($LASTEXITCODE) { throw 'Verification build failed.' }
     & $compiler @common /target:exe /main:LocalAceSwitch.ComponentReportTests /out:ComponentReportTests.exe @backend ComponentReportTests.cs
     if ($LASTEXITCODE) { throw 'Component report test build failed.' }
-    & $compiler @common /target:exe /main:LocalAceSwitch.ExitAssistTests /out:ExitAssistTests.exe @backend Diagnostics.cs ExitWindows.cs ExitAssist.cs ExitAssistTests.cs
+    $exitSupport = '/r:UIAutomationClient.dll','/r:UIAutomationTypes.dll','LauncherTray.cs','ExitWindows.cs'
+    & $compiler @common @wpf /target:exe /main:LocalAceSwitch.ExitAssistTests /out:ExitAssistTests.exe @backend @exitSupport Diagnostics.cs ExitAssist.cs ExitAssistTests.cs
     if ($LASTEXITCODE) { throw 'Exit assistant tests build failed.' }
-    & $compiler @common /target:exe /main:LocalAceSwitch.ExitWindowsTests /out:ExitWindowsTests.exe @backend ExitWindows.cs ExitWindowsTests.cs
+    & $compiler @common @wpf /target:exe /main:LocalAceSwitch.ExitWindowsTests /out:ExitWindowsTests.exe @backend @exitSupport ExitWindowsTests.cs
     if ($LASTEXITCODE) { throw 'Exit window tests build failed.' }
+    & $compiler @common @wpf /target:exe /main:LocalAceSwitch.LauncherTrayTests /out:LauncherTrayTests.exe @backend @exitSupport Diagnostics.cs ExitAssist.cs LauncherTrayTests.cs
+    if ($LASTEXITCODE) { throw 'Launcher tray tests build failed.' }
     & $compiler @common /target:exe /main:LocalAceSwitch.PauseTests /out:PauseTests.exe @backend PauseTests.cs
     if ($LASTEXITCODE) { throw 'Pause test build failed.' }
     & $compiler @common /target:exe /main:LocalAceSwitch.LoginPathTests /out:LoginPathTests.exe @backend LoginPathTests.cs
@@ -64,7 +67,7 @@ try {
     & $compiler @common /target:exe /main:LocalAceSwitch.RuleTests /out:RuleTests.exe DiscoveryRules.cs RuleDocument.cs RuleCache.cs RuleTests.cs
     if ($LASTEXITCODE) { throw 'Rule validation tests build failed.' }
     if (!$NoUI) {
-        & $compiler @common @wpf /r:System.Windows.Forms.dll /r:System.Drawing.dll /target:winexe /main:LocalAceSwitch.ModeProgram /out:AceModeSwitch.exe /win32icon:AceSwitch.ico /win32manifest:Switch.manifest /resource:Main.xaml,Main.xaml @backend ModeUI.cs ExitWindows.cs ExitAssist.cs ExitPanel.cs Theme.cs Extras.cs SingleInstance.cs @updater RuleDocument.cs RuleCache.cs RuleClient.cs RulePanel.cs UpdatePanel.cs DataLocation.cs share\LocationRules.cs Diagnostics.cs TrayArtwork.cs @registration BackupCenter.cs
+        & $compiler @common @wpf /r:System.Windows.Forms.dll /r:System.Drawing.dll /target:winexe /main:LocalAceSwitch.ModeProgram /out:AceModeSwitch.exe /win32icon:AceSwitch.ico /win32manifest:Switch.manifest /resource:Main.xaml,Main.xaml @backend ModeUI.cs @exitSupport ExitAssist.cs ExitPanel.cs Theme.cs Extras.cs SingleInstance.cs @updater RuleDocument.cs RuleCache.cs RuleClient.cs RulePanel.cs UpdatePanel.cs DataLocation.cs share\LocationRules.cs Diagnostics.cs TrayArtwork.cs @registration BackupCenter.cs
         if ($LASTEXITCODE) { throw 'Mode switch compilation failed.' }
         & $compiler @common @wpf /target:exe /out:CheckInstalledUI.exe CheckInstalledUI.cs
         if ($LASTEXITCODE) { throw 'UI tests build failed.' }

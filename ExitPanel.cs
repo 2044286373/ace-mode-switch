@@ -21,13 +21,16 @@ namespace LocalAceSwitch
         {
             var body = new StackPanel();
             var boxes = new List<CheckBox>();
-            bool launcherOnly = targets.Count == 1 && !targets[0].Game && state.Components.GameProcesses == 1;
+            bool launcherOnly = targets.Count == 1 && !targets[0].Game && (state.Components.GameProcesses == 1 ||
+                (targets[0].Tray && state.Components.TrayClientProcesses > 0 &&
+                state.Components.GameProcesses == state.Components.TrayClientProcesses));
+            bool hasTray = targets.Any(t => t.Tray);
             if (targets.Count > 0)
             {
-                body.Children.Add(Line("选择要正常关闭的窗口",Ink,true));
+                body.Children.Add(Line("选择要退出的程序",Ink,true));
                 foreach (var target in targets)
                 {
-                    var label = Line((target.Game ? "游戏　" : "启动器　") + target.Name,Ink,true);
+                    var label = Line((target.Game ? "游戏　" : target.Tray ? "托盘启动器　" : "启动器　") + target.Name,Ink,true);
                     var info = new StackPanel();
                     info.Children.Add(label);
                     var file = Line(System.IO.Path.GetFileName(target.Path) + "   ·   PID " + target.Pid,Muted);
@@ -40,22 +43,23 @@ namespace LocalAceSwitch
                     boxes.Add(box);
                     body.Children.Add(box);
                 }
-                Note(body,"请先结束对局、保存进度。游戏默认不勾选。若弹出退出确认，请在对应窗口处理。",true);
+                if (targets.Any(t => t.Game)) Note(body,"请先结束对局、保存进度。游戏默认不勾选。",true);
+                if (hasTray) Note(body,"将通过启动器自己的托盘菜单选择「退出」。若弹出确认框，请自行确认。",false);
             }
             else if (state.Components.GameActive)
                 body.Children.Add(Line("没有可核实的游戏或启动器窗口。请在程序内正常退出，助手会自动复查。",Ink));
             else
                 body.Children.Add(Line("游戏窗口已关闭，仍有组件在运行。可以等待它自行结束。",Ink));
             if (state.Components.GameActive)
-                Note(body,"若启动器缩到右下角，请从它的托盘菜单退出。ACE 托盘可以保留。",false);
+                Note(body,"ACE 托盘可以保留。未列出的启动器请从它的托盘菜单退出。",false);
             Note(body,"最多等待 30 秒，可以随时停止。检查通过后再确认模式变更。",false);
             Button ok = null;
             string subtitle = "准备切换到" + Engine.Name(selected.Value) +
-                (targets.Count > 0 ? "。只向勾选的窗口发送一次关闭请求。" : "。本次只等待并检查运行状态。");
+                (targets.Count > 0 ? "。只向勾选的程序发送一次退出请求。" : "。本次只等待并检查运行状态。");
             var dialog = Sheet("协助退出",subtitle,body,"仅等待退出",button => ok=button);
             Action update = () => {
                 int n = boxes.Count(x => x.IsChecked == true);
-                ok.Content = n == 0 ? "仅等待退出" : "请求关闭 " + n + " 个窗口";
+                ok.Content = n == 0 ? "仅等待退出" : "请求退出 " + n + " 个程序";
             };
             foreach (var box in boxes)
             {
@@ -92,12 +96,17 @@ namespace LocalAceSwitch
                     exitWait = cancel;
                     apply.IsEnabled = true;
                     apply.Content = "停止等待";
-                    SetMessage(approved.Count == 0 ? "正在等待退出…" : "正在核对所选窗口并请求正常关闭…",false);
+                    SetMessage(approved.Count == 0 ? "正在等待退出…" : "正在核对所选程序并请求正常退出…",false);
                     Action<string> progress = text => Window.Dispatcher.BeginInvoke(new Action(delegate {
                         if (!closed && exitWait == cancel && !cancel.IsCancellationRequested) SetMessage(text,false);
                     }));
-                    var result = await Task.Run(() => ExitAssist.Run(target,approved,cancel.Token,
-                        ComponentReport.Inspect,ExitWindows.Request,progress));
+                    ExitResult result;
+                    using (var requests = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token))
+                    {
+                        requests.CancelAfter(30000);
+                        result = await Task.Run(() => ExitAssist.Run(target,approved,cancel.Token,
+                            ComponentReport.Inspect,item => ExitWindows.Request(item,requests.Token),progress));
+                    }
                     if (closed) return false;
                     if (result == ExitResult.Cancelled || cancel.IsCancellationRequested)
                     {

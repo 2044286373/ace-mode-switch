@@ -15,7 +15,7 @@ namespace LocalAceSwitch
         internal int RuleRevision;
         internal bool Warning, Busy, Unknown, CanPause, GameActive;
         internal bool GameUncertain, ServiceAccessDenied;
-        internal int GameProcesses, OtherActive;
+        internal int GameProcesses, TrayClientProcesses, OtherActive;
         // A stopped service and an absent service with a leftover key are
         // different observations. Neither may be inferred from global idleness.
         private HashSet<string> stopped, residue;
@@ -169,13 +169,14 @@ namespace LocalAceSwitch
             private readonly HashSet<string> uncertainOrActive = new HashSet<string>(Same);
             private readonly HashSet<string> roots = new HashSet<string>(Same);
             private readonly HashSet<string> launchers = new HashSet<string>(Same);
+            private readonly HashSet<string> trayClients = new HashSet<string>(Same);
             private readonly HashSet<string> possible = new HashSet<string>(Same);
             private readonly SortedSet<string> discoveries = new SortedSet<string>(Same);
             private readonly HashSet<string> hintNames = new HashSet<string>(Same);
             private readonly HashSet<string> hintFolders = new HashSet<string>(Same) { "AntiCheatExpert" };
             private readonly string[] hintPrefixes;
             private readonly int longestFolder;
-            private int tray, ace, game;
+            private int tray, ace, game, clientParts;
             internal bool RegistrationUnknown, ProcessUnknown, GameUnknown, DriverListIncomplete;
             internal bool ServiceAccessDenied;
 
@@ -248,6 +249,13 @@ namespace LocalAceSwitch
                 {
                     launchers.Add(item.Launcher);
                     Candidate(item.Launcher);
+                    string trayClient = item.TrayLauncher;
+                    if (trayClient != null)
+                    {
+                        launchers.Add(trayClient);
+                        trayClients.Add(trayClient);
+                        Candidate(trayClient);
+                    }
                 }
                 if (item.IsValorant)
                 {
@@ -274,7 +282,12 @@ namespace LocalAceSwitch
                 if (path.IndexOf(@"\AntiCheatExpert\",StringComparison.OrdinalIgnoreCase) >= 0 &&
                     (name.StartsWith("ACE-",StringComparison.OrdinalIgnoreCase) ||
                      name.StartsWith("SGuard",StringComparison.OrdinalIgnoreCase))) { ace++; return; }
-                if (launchers.Contains(path)) { game++; return; }
+                if (launchers.Contains(path))
+                {
+                    if (trayClients.Contains(path)) clientParts++;
+                    game++;
+                    return;
+                }
                 foreach (string root in roots)
                     if (path.StartsWith(root,StringComparison.OrdinalIgnoreCase)) { game++; return; }
             }
@@ -320,7 +333,8 @@ namespace LocalAceSwitch
                     Summary = summary, Detail = String.Join("\r\n",lines), Discovery = DiscoveryText(), RuleRevision = revision,
                     Busy = busy, Unknown = uncertain, Warning = busy || uncertain, GameActive = game > 0,
                     GameUncertain = GameUnknown || ProcessUnknown, ServiceAccessDenied = ServiceAccessDenied,
-                    GameProcesses = game, OtherActive = drivers.Active + services.Active + ace + boot.Transition,
+                    GameProcesses = game, TrayClientProcesses = clientParts,
+                    OtherActive = drivers.Active + services.Active + ace + boot.Transition,
                     CanPause = !uncertain && !other && boot.Transition == 0
                 };
             }

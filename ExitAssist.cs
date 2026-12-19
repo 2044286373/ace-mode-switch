@@ -28,8 +28,10 @@ namespace LocalAceSwitch
 
         internal static string Remaining(ComponentReport report, Mode target)
         {
+            if (report.GameActive && report.TrayClientProcesses == report.GameProcesses)
+                return "登录器仍在运行。若弹出确认框，请在登录器内处理。";
             if (report.GameActive)
-                return "仍有 " + report.GameProcesses + " 个游戏相关进程。请处理退出确认，若启动器缩到托盘，请从它的菜单退出。";
+                return "仍有 " + report.GameProcesses + " 个游戏相关进程。请留意程序的退出确认。";
             if (target == Mode.Daily && report.OtherActive > 0)
                 return "等待 " + report.OtherActive + " 个组件自行结束。无需手动退出 ACE 托盘。";
             return "正在复查运行状态…";
@@ -42,6 +44,7 @@ namespace LocalAceSwitch
             var timer = Stopwatch.StartNew();
             bool first = true;
             int refused = 0;
+            bool trayRefused = false;
             while (!stop.IsCancellationRequested)
             {
                 var current = inspect();
@@ -57,13 +60,18 @@ namespace LocalAceSwitch
                     {
                         if (stop.IsCancellationRequested) return ExitResult.Cancelled;
                         if (timer.ElapsedMilliseconds >= timeoutMs) return ExitResult.TimedOut;
-                        if (sent.Add(item.Pid) && !request(item)) refused++;
+                        if (sent.Add(item.Pid) && !request(item))
+                        {
+                            if (item.Tray) trayRefused = true;
+                            else refused++;
+                        }
                     }
                 }
                 first = false;
                 int left = timeoutMs - (int)timer.ElapsedMilliseconds;
                 if (left <= 0) return ExitResult.TimedOut;
-                update((refused == 0 ? "" : "有窗口未接受请求。") + Remaining(current,target) +
+                update((trayRefused && current.TrayClientProcesses > 0 ? "未确认托盘菜单退出，请从启动器菜单退出。" :
+                    (refused == 0 ? "" : "有窗口未接受请求。") + Remaining(current,target)) +
                     "  " + ((left + 999) / 1000) + " 秒");
                 if (stop.WaitHandle.WaitOne(Math.Min(intervalMs,left))) return ExitResult.Cancelled;
             }

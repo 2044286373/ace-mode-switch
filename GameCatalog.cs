@@ -16,6 +16,18 @@ namespace LocalAceSwitch
     {
         internal string Name, Root, Evidence, Launcher, SteamId;
         internal bool IsValorant;
+
+        // ACLOS exits after starting the signed desktop client. Its installation
+        // may be on a different drive from the actual game.
+        internal string TrayLauncher
+        {
+            get
+            {
+                if (!IsValorant || !String.IsNullOrEmpty(SteamId) || String.IsNullOrEmpty(Launcher) ||
+                    !String.Equals(ClientInfo.Normalize(Launcher),Launcher,StringComparison.OrdinalIgnoreCase)) return null;
+                return Path.Combine(Path.GetDirectoryName(Launcher),@"Launcher\无畏契约登录器.exe");
+            }
+        }
     }
 
     // Discovery only. An entry is never a permission to launch its files.

@@ -210,7 +210,8 @@ internal static class CheckInstalledUI
             var item=Activator.CreateInstance(target,true);
             Put(item,"Name","示例游戏");
             Put(item,"Game",game);
-            Put(item,"Path",game ? @"D:\Example\Game.exe" : @"D:\Example\Launcher.exe");
+            Put(item,"Tray",!game);
+            Put(item,"Path",game ? @"D:\Example\Game.exe" : @"F:\Example\Launcher\无畏契约登录器.exe");
             Put(item,"Pid",game ? 100 : 101);
             options.Add(item);
         }
@@ -229,7 +230,8 @@ internal static class CheckInstalledUI
                 Require(boxes.Length==2 && boxes.All(b => b.IsChecked==false) &&
                     (string)ok.Content=="仅等待退出","Game must be opt-in");
                 boxes[1].IsChecked=true;
-                Require((string)ok.Content=="请求关闭 1 个窗口","Selected count");
+                Require((string)ok.Content=="请求退出 1 个程序" && ShowsText(dialog,"托盘启动器") &&
+                    ShowsText(dialog,"托盘菜单选择"),"Selected client and tray explanation");
                 if (!confirm) Capture(dialog,prefix+"-exit-assist",1);
                 if (confirm) ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 else dialog.DialogResult=false;
@@ -237,6 +239,20 @@ internal static class CheckInstalledUI
             Require(dialog.ShowDialog()==confirm && (confirm ? selected.Count==1 && selected[0]==options[1] : selected.Count==0),
                 "Approval should include only the chosen launcher");
         }
+        options.RemoveAt(0);
+        Put(report,"GameProcesses",7);
+        Put(report,"TrayClientProcesses",7);
+        PreviewWindow((Window)type.GetMethod("ExitReview",Private).Invoke(ui,new object[]{options,selected}),
+            prefix+"-tray-exit",delegate(Window dialog) {
+                var dock=(DockPanel)dialog.Content;
+                var body=(StackPanel)((ScrollViewer)dock.Children[2]).Content;
+                var box=body.Children.OfType<CheckBox>().Single();
+                var ok=(Button)((StackPanel)dock.Children[1]).Children[1];
+                Require(box.IsChecked==true && (string)ok.Content=="请求退出 1 个程序","single launcher");
+                box.IsChecked=false;
+                Require((string)ok.Content=="仅等待退出","unchecked tray launcher");
+            });
+        Put(report,"TrayClientProcesses",0);
         issues.Add("其他核验问题");
         render();
         Require(!(bool)Field(ui,"CanAssist") && !((Button)window.FindName("Apply")).IsEnabled,"Mixed blockers");

@@ -16,13 +16,14 @@ namespace LocalAceSwitch
         internal string Name, Path;
         internal int Pid;
         internal bool Game;
+        internal bool Tray;
+        internal uint Icon;
         internal long Started;
         internal IntPtr Window;
         internal GameInfo Source;
     }
 
-    // Catalog matches alone never authorize a close. Only a signed, visible
-    // foreground application belonging to this user and session can be offered.
+    // The only non-window target is the verified launcher's own notification icon.
     internal static class ExitWindows
     {
         private static readonly StringComparer Same = StringComparer.OrdinalIgnoreCase;
@@ -34,13 +35,13 @@ namespace LocalAceSwitch
             @"steam|epicgames|wegame|riotclient|ubisoft|battle[.]net|galaxyclient|gamecenter|eaapp|eadesktop",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        private static void Add(List<ExitTarget> list, GameInfo source, string path, bool game)
+        private static void Add(List<ExitTarget> list, GameInfo source, string path, bool game, bool tray = false)
         {
             // Protected folders apply to the entire executable path. A signed
             // game can live under a platform's library, but never close the platform.
             if (String.IsNullOrEmpty(path) || ProtectedPath.IsMatch(path) ||
                 SharedPlatform.IsMatch(game ? Path.GetFileName(path) : path)) return;
-            list.Add(new ExitTarget { Name = source.Name, Path = path, Game = game, Source = source });
+            list.Add(new ExitTarget { Name = source.Name, Path = path, Game = game, Tray = tray, Source = source });
         }
 
         // Deliberately narrow. A process somewhere below a game directory can
@@ -71,7 +72,10 @@ namespace LocalAceSwitch
                     games.Any(g => g != game && Same.Equals(g.Launcher,game.Launcher))) continue;
                 if (game.IsValorant ? Same.Equals(Path.GetFileName(game.Launcher),ClientInfo.ChinaExe) :
                     GameCatalog.Launcher(game.Root,game.Launcher) != null)
+                {
                     Add(list,game,game.Launcher,false);
+                    if (game.TrayLauncher != null) Add(list,game,game.TrayLauncher,false,true);
+                }
             }
             return list.GroupBy(t => t.Path,Same).Where(g => g.Count() == 1).Select(g => g.First()).ToList();
         }
@@ -84,7 +88,14 @@ namespace LocalAceSwitch
                 if (!item.Game)
                 {
                     if (item.Source.IsValorant)
-                        return Same.Equals(ClientInfo.InstalledPath(),item.Path) && ClientInfo.VerifyPublisher(file);
+                    {
+                        string path = ClientInfo.InstalledPath();
+                        if (!Same.Equals(path,item.Source.Launcher) || !ClientInfo.VerifyPublisher(file)) return false;
+                        if (!item.Tray) return Same.Equals(path,item.Path);
+                        return Same.Equals(item.Source.TrayLauncher,item.Path) &&
+                            Same.Equals(GameCatalog.Local(path,false),path) && ClientInfo.VerifyPublisher(path) &&
+                            Same.Equals(FileVersionInfo.GetVersionInfo(item.Path).ProductName,"无畏契约登录器");
+                    }
                     string original = FileVersionInfo.GetVersionInfo(item.Path).OriginalFilename;
                     return (String.IsNullOrEmpty(original) || Same.Equals(original,Path.GetFileName(item.Path))) &&
                         GameEntry.Eligible(item.Source);
@@ -127,7 +138,8 @@ namespace LocalAceSwitch
             return live != null && expected != null && expected.Pid > 0 && expected.Window != IntPtr.Zero &&
                 expected.Started > 0 && expected.Pid == live.Pid && expected.Window == live.Window &&
                 expected.Started == live.Started && Same.Equals(expected.Path,live.Path) &&
-                expected.Name == live.Name && expected.Game == live.Game;
+                expected.Name == live.Name && expected.Game == live.Game &&
+                expected.Tray == live.Tray && expected.Icon == live.Icon && (!expected.Tray || (!expected.Game && expected.Icon != 0));
         }
 
         private static bool Visible(Process process, IntPtr window)
@@ -140,15 +152,29 @@ namespace LocalAceSwitch
 
         private static ExitTarget Inspect(Process process, ExitTarget candidate)
         {
-            IntPtr window = process.MainWindowHandle;
-            if (!Visible(process,window) || !Same.Equals(process.MainModule.FileName,candidate.Path)) return null;
+            uint icon = 0;
+            IntPtr window = candidate.Tray ? LauncherTray.Host(process.Id,out icon) : IntPtr.Zero;
+            bool tray = window != IntPtr.Zero;
+            if (!tray)
+            {
+                // Never treat a renderer/helper of the multi-process login client as a launcher.
+                if (candidate.Tray) return null;
+                icon = 0;
+                window = process.MainWindowHandle;
+            }
+            if (window == IntPtr.Zero || (!tray && !Visible(process,window)) ||
+                !Same.Equals(process.MainModule.FileName,candidate.Path)) return null;
             long started = process.StartTime.ToUniversalTime().Ticks;
             if (!Owned(process) || !Verified(candidate)) return null;
             process.Refresh();
-            if (process.HasExited || window != process.MainWindowHandle || !Visible(process,window) ||
-                process.StartTime.ToUniversalTime().Ticks != started) return null;
+            if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != started) return null;
+            if (tray)
+            {
+                if (!LauncherTray.Matches(process.Id,window,icon)) return null;
+            }
+            else if (window != process.MainWindowHandle || !Visible(process,window)) return null;
             return new ExitTarget { Pid = process.Id, Started = started, Window = window, Name = candidate.Name,
-                Path = candidate.Path, Game = candidate.Game };
+                Path = candidate.Path, Game = candidate.Game, Tray=tray, Icon=icon };
         }
 
         internal static List<ExitTarget> Find()
@@ -171,18 +197,35 @@ namespace LocalAceSwitch
                 }
                 finally { foreach (var match in matches) match.Dispose(); }
             }
-            return result;
+            return DistinctLaunchers(result);
         }
 
-        internal static bool Request(ExitTarget item)
+        internal static List<ExitTarget> DistinctLaunchers(List<ExitTarget> targets)
+        {
+            // When the same client owns both a tray icon and visible auxiliary
+            // windows, offer only the single verified icon owner. Ambiguity blocks it.
+            return targets.Where(x => {
+                if (x.Game) return true;
+                int icons = targets.Count(y => y.Tray && Same.Equals(x.Path,y.Path));
+                return icons == 0 || (icons == 1 && x.Tray);
+            }).ToList();
+        }
+
+        internal static bool Request(ExitTarget item,System.Threading.CancellationToken stop)
         {
             try
             {
-                if (item == null || item.Pid <= 0 || item.Window == IntPtr.Zero) return false;
+                if (item == null || item.Pid <= 0 || item.Window == IntPtr.Zero || stop.IsCancellationRequested) return false;
                 var current = Candidates(GameCatalog.Scan()).SingleOrDefault(x => Same.Equals(item.Path,x.Path));
                 if (current == null) return false;
                 using (var process = Process.GetProcessById(item.Pid))
-                    return SameWindow(item,Inspect(process,current)) && process.CloseMainWindow();
+                {
+                    if (!SameWindow(item,Inspect(process,current)) || stop.IsCancellationRequested) return false;
+                    if (item.Tray)
+                        return current.Tray && LauncherTray.Exit(item,stop,() => !process.HasExited &&
+                            Find().Any(live => SameWindow(item,live)));
+                    return process.CloseMainWindow();
+                }
             }
             catch (Exception) { return false; }
         }
